@@ -1,0 +1,53 @@
+# ----------------------------
+# Build / generated artifacts
+# ----------------------------
+work/
+waves/
+sim/
+.bender/
+
+# ----------------------------
+# Logs / transcripts
+# ----------------------------
+transcript
+*.log
+
+# ----------------------------
+# Waveforms / dumps
+# ----------------------------
+*.vcd
+*.vpd
+*.fst
+*.wlf
+
+# ----------------------------
+# Tool-generated configs
+# ----------------------------
+modelsim.ini
+compile.tcl
+
+# ----------------------------
+# Temporary / backup files
+# ----------------------------
+*~
+*.bak
+*.tmp
+*.swp
+*.swo
+
+# ----------------------------
+# OS / editor files
+# ----------------------------
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# ----------------------------
+# Keep tracked source files
+# ----------------------------
+!rtl/
+!tb/
+!Makefile
+!Bender.yml
+!Bender.lock
