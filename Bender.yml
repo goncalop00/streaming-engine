@@ -1,0 +1,19 @@
+package:
+  name: streaming-engine
+  authors:
+    - "G"
+
+sources:
+  - rtl/common/se_package.sv
+  - rtl/common/se_agu.sv
+  - rtl/common/se_fifo.sv
+  - rtl/read/reuse_buffer.sv
+  - rtl/read/read_stream.sv
+  - rtl/read/read_stream_fsm.sv
+  - rtl/read/se_read_stream_top.sv
+  - rtl/write/write_ctrl.sv
+  - rtl/write/write_stream.sv
+  - rtl/write/write_stream_fsm.sv
+  - rtl/write/se_write_stream_top.sv
+  - rtl/se_top.sv
+  
