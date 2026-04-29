@@ -1,10 +1,15 @@
-// se_read_stream_top.sv — Integration Wrapper (V1/V2, fixes applied)
+// se_read_stream_top.sv — Integration Wrapper (V1/V2/V4, fixes applied)
 //
 // Fix 1 (spurious fetch):   accepted gated by !fetch_done in reuse_buffer
 // Fix 2 (start re-arm):     start routed to reuse_buffer for counter reset
 // Fix 4 (dim=3 support):    idx2 counter added in reuse_buffer; stride2
 //                            added to se_agu; last_row covers all 3 dims
-// Fix 5 (AGU idle address): mem_addr gated by stream_en; '0 when not active
+// Fix 5 (AGU idle address): mem_addr gated by stream_en && !fetch_done
+//                            (PULP integration: prevents spurious extra push
+//                            on the cycle after the last fetch_accepted, when
+//                            idx0 has wrapped to 0 and stream_en is still 1)
+// V4   (window mode):       win_next_row from reuse_buffer muxed into AGU
+//                            idx1 when k_rows > 1 (else idx1 directly)
 //
 // Layer structure:
 //   L3  read_stream_fsm  — lifecycle control (stream_en, done)
@@ -53,6 +58,11 @@ module se_read_stream_top #(
   logic [31:0] idx0;
   logic [31:0] idx1;
   logic [31:0] idx2;
+  logic [31:0] win_next_row;  // physical fetch row index for window mode
+
+  // AGU dim-1: use win_next_row when k_rows > 1, else idx1
+  logic [31:0] agu_idx1;
+  assign agu_idx1 = (desc.k_rows > 1) ? win_next_row : idx1;
 
   logic [31:0] agu_addr;
 
@@ -92,7 +102,7 @@ module se_read_stream_top #(
     .stride1    (desc.stride[1]),
     .stride2    (desc.stride[2]),
     .idx0       (idx0),
-    .idx1       (idx1),
+    .idx1       (agu_idx1),
     .idx2       (idx2),
     .fetch_addr (agu_addr)
   );
@@ -109,22 +119,23 @@ module se_read_stream_top #(
 
   // ── L2.2: reuse_buffer ────────────────────────────────────────────────────
   reuse_buffer #(.DATA_W(DATA_W)) u_rb (
-    .clk        (clk),
-    .rst_n      (rst_n),
-    .stream_en  (stream_en),
-    .start      (start),
-    .src_valid  (rs_src_valid),
-    .src_data   (rs_src_data),
-    .src_ready  (rs_src_ready),
-    .dst_valid  (rb_dst_valid),
-    .dst_data   (rb_dst_data),
-    .dst_ready  (!fifo_full),
-    .desc       (desc),
-    .idx0       (idx0),
-    .idx1       (idx1),
-    .idx2       (idx2),
-    .fetch_done (fetch_done),
-    .perf       ()             // perf accessed hierarchically via dut.u_rb.perf
+    .clk           (clk),
+    .rst_n         (rst_n),
+    .stream_en     (stream_en),
+    .start         (start),
+    .src_valid     (rs_src_valid),
+    .src_data      (rs_src_data),
+    .src_ready     (rs_src_ready),
+    .dst_valid     (rb_dst_valid),
+    .dst_data      (rb_dst_data),
+    .dst_ready     (!fifo_full),
+    .desc          (desc),
+    .idx0          (idx0),
+    .idx1          (idx1),
+    .idx2          (idx2),
+    .win_next_row_o(win_next_row),
+    .fetch_done    (fetch_done),
+    .perf          ()             // perf accessed hierarchically via dut.u_rb.perf
   );
 
   // ── L1: FIFO ──────────────────────────────────────────────────────────────

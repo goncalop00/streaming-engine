@@ -1,4 +1,4 @@
-// reuse_buffer.sv — L2.2 Datapath Layer (elastic stage) — V2
+// reuse_buffer.sv — L2.2 Datapath Layer (elastic stage) — V3
 //
 // V2 changes from V1:
 //   1. do_fetch: (idx[reuse_dim] == 0) mux. reuse_dim >= MAX_DIM → always fetch.
@@ -8,8 +8,19 @@
 //   5. fetch_complete: retained as guard on fetch_accepted for no-reuse streams.
 //   6. perf: performance counter struct output (reset on rst_n only).
 //
+// V3 adds window mode (k_rows > 1):
+//   - k_rows rows stored in a circular buffer; write_slot = win_next_row % k_rows.
+//   - Initial fill: fetch exactly k_rows rows before entering window run.
+//   - Window run: for each output position, for each column, output k_rows
+//     elements (one per buffer slot), then slide → fetch exactly one new row.
+//   - win_next_row: physical input row index being fetched; routed to AGU as
+//     idx1 when k_rows > 1 (via win_next_row_o out of this module).
+//   - win_out_row: inner loop counter (0 .. k_rows-1) within each column.
+//   - idx1: counts output positions (0 .. bound[1]-1); still drives last_dim1.
+//
 // Counter reset policy:
-//   idx0/idx1/idx2/replay_ptr/fetch_complete/all_done_r: reset on rst_n OR start.
+//   idx0/idx1/idx2/replay_ptr/win_*/write_slot/fetch_complete/all_done_r:
+//     reset on rst_n OR start.
 //   perf counters: reset on rst_n ONLY — accumulate across re-arms.
 //   Read perf before issuing start to capture per-run values.
 
@@ -43,9 +54,10 @@ module reuse_buffer #(
   output logic [31:0]       idx1,
   output logic [31:0]       idx2,
 
+  // Window mode: physical row index for AGU dim-1 (valid when k_rows > 1)
+  output logic [31:0]       win_next_row_o,
+
   // Completion to FSM (L3)
-  // V1: fires when last fetch accepted (fetch_complete)
-  // V2: fires when last element — fetch OR replay — sent to FIFO (all_done_r)
   output logic              fetch_done,
 
   // Performance counters — hierarchical access in simulation (+acc)
@@ -55,114 +67,190 @@ module reuse_buffer #(
   // ── Storage ───────────────────────────────────────────────────────────────
   logic [DATA_W-1:0] reuse_buf [0:MAX_REUSE_BUF_ELEMS-1];
 
-  // ── replay_ptr ────────────────────────────────────────────────────────────
+  // ── k_rows == 1: replay pointer ───────────────────────────────────────────
   logic [31:0] replay_ptr;
 
-  // ── buf_rdata: combinational read port (NBA-safe) ─────────────────────────
   logic [DATA_W-1:0] buf_rdata;
   always_comb buf_rdata = reuse_buf[replay_ptr];
 
+  // ── Window mode (k_rows > 1) state ────────────────────────────────────────
+  logic [31:0] win_next_row;     // physical input row index being fetched
+  logic [31:0] win_fetch_target; // fetch until win_next_row == this
+  logic [31:0] win_out_row;      // row within window to output (0..k_rows-1)
+  logic [31:0] write_slot;       // win_next_row % k_rows, tracked incrementally
+
+  assign win_next_row_o = win_next_row;
+
+  // ── Window buffer address computation ─────────────────────────────────────
+  logic [31:0] read_slot_raw;
+  logic [31:0] read_slot;
+  logic [31:0] win_buf_waddr;
+  logic [31:0] win_buf_raddr;
+
+  assign read_slot_raw = write_slot + win_out_row;
+  assign read_slot     = (read_slot_raw >= desc.k_rows)
+                       ? read_slot_raw - desc.k_rows
+                       : read_slot_raw;
+  assign win_buf_waddr = write_slot * desc.bound[0] + idx0;
+  assign win_buf_raddr = read_slot  * desc.bound[0] + idx0;
+
+  logic [DATA_W-1:0] buf_rdata_win;
+  always_comb buf_rdata_win = reuse_buf[win_buf_raddr];
+
   // ── do_fetch ──────────────────────────────────────────────────────────────
-  // Evaluated from registered counters — takes effect the cycle after counter
-  // update, which is also the cycle the replay path becomes active.
   logic do_fetch;
   always_comb begin
-    if (desc.reuse_dim >= MAX_DIM)
+    if (desc.k_rows > 1)
+      do_fetch = (win_next_row < win_fetch_target);
+    else if (desc.reuse_dim >= MAX_DIM)
       do_fetch = 1'b1;
     else
       case (desc.reuse_dim[1:0])
         2'd0:    do_fetch = (idx0 == '0);
-        2'd1:    do_fetch = (idx1 == '0); 
+        2'd1:    do_fetch = (idx1 == '0);
         2'd2:    do_fetch = (idx2 == '0);
         default: do_fetch = 1'b1;
       endcase
   end
 
-  // ── fetch_complete ────────────────────────────────────────────────────────
-  // Guards fetch_accepted from spurious re-fire after last fetch element.
-  // Primarily needed for no-reuse streams where do_fetch stays 1.
+  // ── fetch_complete (k_rows == 1 guard against spurious re-fire) ───────────
   logic fetch_complete;
 
   // ── all_done_r ────────────────────────────────────────────────────────────
-  // True stream completion: fires after last fetch OR last replay element.
-  // Drives fetch_done to FSM. Also gates replay_accepted to suppress
-  // spurious replay in the 2-cycle window before stream_en falls.
   logic all_done_r;
   assign fetch_done = all_done_r;
 
   // ── Backpressure ──────────────────────────────────────────────────────────
-  assign src_ready = dst_ready;
+  // k_rows > 1: fill writes to the buffer, not the FIFO — always accept from
+  // memory regardless of FIFO state.
+  // k_rows == 1: propagate FIFO full upstream (stream-through path).
+  assign src_ready = (desc.k_rows > 1) ? 1'b1 : dst_ready;
 
   // ── Completion combinational terms ────────────────────────────────────────
-  logic last_col, last_replay_col, last_dim1, last_dim2, last_row;
+  logic last_col, last_replay_col, last_dim1, last_dim2, last_row, last_win_row;
 
   assign last_col        = (idx0       == desc.bound[0] - 1);
   assign last_replay_col = (replay_ptr == desc.bound[0] - 1);
   assign last_dim1       = (desc.dim < 2) || (idx1 == desc.bound[1] - 1);
   assign last_dim2       = (desc.dim < 3) || (idx2 == desc.bound[2] - 1);
   assign last_row        = last_dim1 && last_dim2;
+  assign last_win_row    = (win_out_row == desc.k_rows - 1);
 
   // ── fetch_accepted ────────────────────────────────────────────────────────
   logic fetch_accepted;
-  assign fetch_accepted = src_valid && src_ready && do_fetch && !fetch_complete;
+  assign fetch_accepted = src_valid && src_ready && do_fetch &&
+                          ((desc.k_rows > 1) || !fetch_complete);
 
-  // ── replay_accepted ───────────────────────────────────────────────────────
-  // Fires when in replay mode, downstream ready, engine active, not done.
-  // Buffer is always valid during replay (written in preceding fetch pass).
+  // ── replay_accepted (k_rows == 1 only) ────────────────────────────────────
   logic replay_accepted;
-  assign replay_accepted = dst_ready && !do_fetch && stream_en && !all_done_r;
+  assign replay_accepted = (desc.k_rows <= 1) && dst_ready && !do_fetch
+                         && stream_en && !all_done_r;
+
+  // ── win_replay_accepted (k_rows > 1 only) ─────────────────────────────────
+  logic win_replay_accepted;
+  assign win_replay_accepted = (desc.k_rows > 1) && dst_ready && !do_fetch
+                             && stream_en && !all_done_r;
 
   // ── dst_valid / dst_data ──────────────────────────────────────────────────
-  assign dst_valid = fetch_accepted || replay_accepted;
-  assign dst_data  = do_fetch ? src_data : buf_rdata;
+  // k_rows > 1: fetch writes to buffer only; FIFO is filled by win_replay only.
+  // k_rows == 1: fetch streams through to FIFO (existing behaviour).
+  assign dst_valid = (fetch_accepted && (desc.k_rows <= 1))
+                   || replay_accepted
+                   || win_replay_accepted;
+  always_comb begin
+    if (do_fetch)
+      dst_data = src_data;
+    else if (desc.k_rows > 1)
+      dst_data = buf_rdata_win;
+    else
+      dst_data = buf_rdata;
+  end
 
-  // ── all_done_now: fires on the cycle the last element exits ───────────────
+  // ── all_done_now ──────────────────────────────────────────────────────────
   logic all_done_now;
-  assign all_done_now = (fetch_accepted  && last_col        && last_row) ||
-                        (replay_accepted && last_replay_col && last_row);
+  assign all_done_now =
+    (fetch_accepted      && last_col        && last_row && (desc.k_rows <= 1)) ||
+    (replay_accepted     && last_replay_col && last_row                       ) ||
+    (win_replay_accepted && last_col        && last_win_row && last_row       );
 
   // ── Sequential: counters and state ────────────────────────────────────────
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      idx0           <= '0;
-      idx1           <= '0;
-      idx2           <= '0;
-      replay_ptr     <= '0;
-      fetch_complete <= 1'b0;
-      all_done_r     <= 1'b0;
+      idx0             <= '0;
+      idx1             <= '0;
+      idx2             <= '0;
+      replay_ptr       <= '0;
+      fetch_complete   <= 1'b0;
+      all_done_r       <= 1'b0;
+      win_next_row     <= '0;
+      win_fetch_target <= '0;
+      win_out_row      <= '0;
+      write_slot       <= '0;
 
     end else if (start) begin
-      idx0           <= '0;
-      idx1           <= '0;
-      idx2           <= '0;
-      replay_ptr     <= '0;
-      fetch_complete <= 1'b0;
-      all_done_r     <= 1'b0;
+      idx0             <= '0;
+      idx1             <= '0;
+      idx2             <= '0;
+      replay_ptr       <= '0;
+      fetch_complete   <= 1'b0;
+      all_done_r       <= 1'b0;
+      win_next_row     <= '0;
+      win_fetch_target <= desc.k_rows;  // prefetch k_rows rows on start
+      win_out_row      <= '0;
+      write_slot       <= '0;
 
     end else if (fetch_accepted) begin
-      assert (idx0 < MAX_REUSE_BUF_ELEMS)
-        else $fatal(1, "reuse_buffer: idx0=%0d exceeds MAX=%0d",
-                    idx0, MAX_REUSE_BUF_ELEMS);
 
-      reuse_buf[idx0] <= src_data;
+      if (desc.k_rows > 1) begin
+        // ── Window fetch ──────────────────────────────────────────────────
+        assert (win_buf_waddr < MAX_REUSE_BUF_ELEMS)
+          else $fatal(1, "reuse_buffer: win_buf_waddr=%0d exceeds MAX=%0d",
+                      win_buf_waddr, MAX_REUSE_BUF_ELEMS);
 
-      if (last_col) begin
-        idx0 <= '0;
-        if (last_row) begin
-          fetch_complete <= 1'b1;
-        end else if (last_dim1) begin
-          idx1 <= '0;
-          idx2 <= idx2 + 1'b1;
+        reuse_buf[win_buf_waddr] <= src_data;
+
+        if (last_col) begin
+          idx0 <= '0;
+          win_next_row <= win_next_row + 1;
+          // write_slot cycles 0..k_rows-1
+          if (write_slot == desc.k_rows - 1)
+            write_slot <= '0;
+          else
+            write_slot <= write_slot + 1;
+          // When the final row of the fill completes, reset win_out_row for RUN
+          if (win_next_row + 1 == win_fetch_target)
+            win_out_row <= '0;
         end else begin
-          idx1 <= idx1 + 1'b1;
+          idx0 <= idx0 + 1;
         end
+
       end else begin
-        idx0 <= idx0 + 1'b1;
+        // ── Normal fetch (k_rows == 1) ──────────────────────────────────────
+        assert (idx0 < MAX_REUSE_BUF_ELEMS)
+          else $fatal(1, "reuse_buffer: idx0=%0d exceeds MAX=%0d",
+                      idx0, MAX_REUSE_BUF_ELEMS);
+
+        reuse_buf[idx0] <= src_data;
+
+        if (last_col) begin
+          idx0 <= '0;
+          if (last_row) begin
+            fetch_complete <= 1'b1;
+          end else if (last_dim1) begin
+            idx1 <= '0;
+            idx2 <= idx2 + 1'b1;
+          end else begin
+            idx1 <= idx1 + 1'b1;
+          end
+        end else begin
+          idx0 <= idx0 + 1'b1;
+        end
+
+        if (all_done_now) all_done_r <= 1'b1;
       end
 
-      if (all_done_now) all_done_r <= 1'b1;
-
     end else if (replay_accepted) begin
+      // ── k_rows == 1 replay ──────────────────────────────────────────────
       if (last_replay_col) begin
         replay_ptr <= '0;
         if (!last_row) begin
@@ -179,12 +267,39 @@ module reuse_buffer #(
 
       if (all_done_now) all_done_r <= 1'b1;
 
+    end else if (win_replay_accepted) begin
+      // ── k_rows > 1 window run ───────────────────────────────────────────
+      if (!last_win_row) begin
+        // More rows of this window to output at this column
+        win_out_row <= win_out_row + 1;
+      end else begin
+        // Finished all k_rows rows at this column
+        win_out_row <= '0;
+        if (!last_col) begin
+          idx0 <= idx0 + 1;
+        end else begin
+          // Finished all columns for this output position
+          idx0 <= '0;
+          if (!last_row) begin
+            // Advance outer loop (output position counter)
+            if (last_dim1) begin
+              idx1 <= '0;
+              idx2 <= idx2 + 1;
+            end else begin
+              idx1 <= idx1 + 1;
+            end
+            // Slide window: fetch exactly one new row next
+            win_fetch_target <= win_next_row + 1;
+          end
+          // If last_row: all_done_now fires below — no more fetches needed
+        end
+      end
+
+      if (all_done_now) all_done_r <= 1'b1;
     end
   end
 
   // ── Performance counters ──────────────────────────────────────────────────
-  // Separate always_ff block — reset on rst_n ONLY.
-  // Not gated by start: counters accumulate across re-arms.
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       perf.fetch_count         <= '0;
@@ -198,14 +313,14 @@ module reuse_buffer #(
       if (fetch_accepted)
         perf.fetch_count <= perf.fetch_count + 1;
 
-      if (replay_accepted)
+      if (replay_accepted || win_replay_accepted)
         perf.replay_count <= perf.replay_count + 1;
 
-      if (fetch_accepted || replay_accepted)
+      if (fetch_accepted || replay_accepted || win_replay_accepted)
         perf.active_cycles <= perf.active_cycles + 1;
 
-      // fetch stall: wants to fetch, FIFO full
-      if (src_valid && do_fetch && !fetch_complete && !src_ready)
+      // fetch stall: k_rows==1 only (k_rows>1 always accepts from memory)
+      if (desc.k_rows <= 1 && src_valid && do_fetch && !fetch_complete && !src_ready)
         perf.fetch_stall_cycles <= perf.fetch_stall_cycles + 1;
 
       // replay stall: wants to replay, FIFO full

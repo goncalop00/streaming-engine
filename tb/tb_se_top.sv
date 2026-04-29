@@ -46,6 +46,8 @@
 //   T1: all three streams configured — 2mm inner loop, verify result[0..3]
 //   T2: only in0 configured — read stream 0 alone, done fires immediately for in1/out0
 //   T3: software re-arm — pulse start again after done, verify fresh stream
+//   T4: window mode (k_rows=2) — 4×4 image, 3 output positions, 24 elements
+//   T5: jacobi2d (k_rows=3) — 5×5 grid, 5-point stencil, 9 interior results
 
 `timescale 1ns/1ps
 import se_pkg::*;
@@ -414,7 +416,7 @@ module tb_se_top;
       $display("[PASS] T2: done_in1=0 (in1 never started)"); pass_count++;
     end
 
-    // ── Test 3: software re-arm (start while done=1, no rst_n) ───────────
+    // ── Test 3: software re-arm (start while done=1, no rst_n) ──────────
     // After T2, pulse start again. Verify done deasserts, fresh stream runs.
     test_id = 3;
     $display("\n--- Test 3: software re-arm (start while done=1) ---");
@@ -449,6 +451,240 @@ module tb_se_top;
       end
     end
     check_done("T3", 20);
+
+    // ── Test 4: window mode (k_rows = 2) ──────────────────────────────────
+    // Image: 4 rows × 4 cols, stored row-major.
+    //   image[r][c] = float(r*COLS_W + c + 1)  → values 1..16
+    // k_rows = 2, bound[1] = ROWS_W - k_rows + 1 = 3 output positions.
+    //
+    // Output order (inner-most loop = win_out_row):
+    //   for pos in [0..2]: for col in [0..3]: for r in [0..1]:
+    //     output image[pos+r][col]
+    //
+    // Expected flat sequence (24 elements):
+    //   pos=0: (1,5),(2,6),(3,7),(4,8)
+    //   pos=1: (5,9),(6,10),(7,11),(8,12)
+    //   pos=2: (9,13),(10,14),(11,15),(12,16)
+    test_id = 4;
+    $display("\n--- Test 4: window mode (k_rows=2, 4x4 image, 3 output positions) ---");
+    do_reset();
+
+    begin
+      localparam int ROWS_W  = 4;
+      localparam int COLS_W  = 4;
+      localparam int KR      = 2;
+      localparam int OUT_POS = ROWS_W - KR + 1;  // 3
+      localparam int BASE_W  = 32'h4000;
+
+      // Float encodings for values 1..16
+      localparam logic [31:0] FVALS[16] = '{
+        32'h3F800000,  //  1.0
+        32'h40000000,  //  2.0
+        32'h40400000,  //  3.0
+        32'h40800000,  //  4.0
+        32'h40A00000,  //  5.0
+        32'h40C00000,  //  6.0
+        32'h40E00000,  //  7.0
+        32'h41000000,  //  8.0
+        32'h41100000,  //  9.0
+        32'h41200000,  // 10.0
+        32'h41300000,  // 11.0
+        32'h41400000,  // 12.0
+        32'h41500000,  // 13.0
+        32'h41600000,  // 14.0
+        32'h41700000,  // 15.0
+        32'h41800000   // 16.0
+      };
+
+      // Write image into L2 at BASE_W (row-major)
+      for (int r = 0; r < ROWS_W; r++)
+        for (int c = 0; c < COLS_W; c++)
+          write_float(BASE_W + (r*COLS_W + c)*4, FVALS[r*COLS_W + c]);
+
+      // Descriptor: window stream on in0 only
+      desc_in0.base_addr    = BASE_W;
+      desc_in0.element_size = 32;
+      desc_in0.dim          = 2;
+      desc_in0.bound[0]     = COLS_W;   // 4 columns
+      desc_in0.bound[1]     = OUT_POS;  // 3 output positions
+      desc_in0.bound[2]     = 0;
+      desc_in0.stride[0]    = 4;              // element stride (bytes)
+      desc_in0.stride[1]    = COLS_W * 4;    // row stride = 16 bytes
+      desc_in0.stride[2]    = 0;
+      desc_in0.k_rows       = KR;            // 2-row window
+      desc_in0.k_cols       = 1;
+      desc_in0.reuse_dim    = MAX_DIM;       // not used in window mode
+
+      configured = 3'b001;  // in0 only
+
+      @(posedge clk); #1; start = 1; @(posedge clk); #1; start = 0;
+
+      // Drain and verify all OUT_POS * COLS_W * KR = 24 elements
+      begin
+        int elem;
+        elem = 0;
+        pop_req_in0 = 1;
+        for (int cyc = 0; cyc < 200 && elem < OUT_POS*COLS_W*KR; cyc++) begin
+          @(posedge clk); #1;
+          if (pop_valid_in0) begin
+            // Compute expected value: pos = elem / (COLS_W*KR)
+            //                        col = (elem % (COLS_W*KR)) / KR
+            //                        row_in_win = elem % KR
+            //                        actual_row = pos + row_in_win
+            int pos, col, row_in_win, actual_row, val_idx;
+            pos        = elem / (COLS_W * KR);
+            col        = (elem % (COLS_W * KR)) / KR;
+            row_in_win = elem % KR;
+            actual_row = pos + row_in_win;
+            val_idx    = actual_row * COLS_W + col;  // 0-based index into FVALS
+            check_val($sformatf("T4 elem[%0d] pos=%0d col=%0d r=%0d",
+                                elem, pos, col, actual_row),
+                      pop_data_in0, FVALS[val_idx]);
+            elem++;
+          end
+        end
+        pop_req_in0 = 0;
+        if (elem < OUT_POS*COLS_W*KR) begin
+          $display("[FAIL] T4: only got %0d/%0d elements",
+                   elem, OUT_POS*COLS_W*KR);
+          fail_count++;
+        end
+      end
+
+      check_done("T4", 50);
+    end
+
+    // ── Test 5: jacobi2d — 5-point stencil, 5×5 grid, k_rows=3 ──────────────
+    // src[r][c] = float(r*N+c+1), N=5, values 1.0..25.0
+    // dst[i+1][j] = 0.2*(src[i][j] + src[i+1][j] + src[i+2][j]
+    //                   + src[i+1][j-1] + src[i+1][j+1])  for i=0..2, j=1..3
+    //
+    // SE in0: k_rows=3, bound={5,3}, stride={4,20}
+    //   Pop order per output pos p: for col j=0..4: src[p][j], src[p+1][j], src[p+2][j]
+    //   Total: 3 output positions × 5 cols × 3 rows = 45 pops
+    // SE out0: bound={3,3}, stride={4,20}, base=BASE_DST+24 (dst[1][1])
+    //   Total: 9 pushes
+    //
+    // Expected dst interior:
+    //   dst[1][1..3] = {7.0,  8.0,  9.0}
+    //   dst[2][1..3] = {12.0, 13.0, 14.0}
+    //   dst[3][1..3] = {17.0, 18.0, 19.0}
+    test_id = 5;
+    $display("\n--- Test 5: jacobi2d (5x5, k_rows=3) ---");
+    do_reset();
+
+    begin : T5
+      localparam int N        = 5;
+      localparam int BASE_SRC = 32'h8000;
+      localparam int BASE_DST = 32'hA000;
+
+      // src[r][c] = float(r*N+c+1), row-major, values 1.0..25.0
+      localparam logic [31:0] SRC_VALS[25] = '{
+        32'h3F800000, 32'h40000000, 32'h40400000, 32'h40800000, 32'h40A00000,  // row 0:  1.. 5
+        32'h40C00000, 32'h40E00000, 32'h41000000, 32'h41100000, 32'h41200000,  // row 1:  6..10
+        32'h41300000, 32'h41400000, 32'h41500000, 32'h41600000, 32'h41700000,  // row 2: 11..15
+        32'h41800000, 32'h41880000, 32'h41900000, 32'h41980000, 32'h41A00000,  // row 3: 16..20
+        32'h41A80000, 32'h41B00000, 32'h41B80000, 32'h41C00000, 32'h41C80000   // row 4: 21..25
+      };
+
+      // Expected interior results, row-major: 7.0..9.0, 12.0..14.0, 17.0..19.0
+      localparam logic [31:0] EXP_DST[9] = '{
+        32'h40E00000,  //  7.0  dst[1][1]
+        32'h41000000,  //  8.0  dst[1][2]
+        32'h41100000,  //  9.0  dst[1][3]
+        32'h41400000,  // 12.0  dst[2][1]
+        32'h41500000,  // 13.0  dst[2][2]
+        32'h41600000,  // 14.0  dst[2][3]
+        32'h41880000,  // 17.0  dst[3][1]
+        32'h41900000,  // 18.0  dst[3][2]
+        32'h41980000   // 19.0  dst[3][3]
+      };
+
+      // Build expected pop sequence:
+      // for p=0..2 (output pos), c=0..4 (col), r=0..2 (window row):
+      //   exp_pops[p*15 + c*3 + r] = SRC_VALS[(p+r)*N + c]
+      logic [31:0] exp_pops[45];
+      begin : build_pops
+        int idx; idx = 0;
+        for (int p = 0; p < N-2; p++)
+          for (int c = 0; c < N; c++)
+            for (int r = 0; r < 3; r++) begin
+              exp_pops[idx] = SRC_VALS[(p+r)*N + c];
+              idx++;
+            end
+      end
+
+      // Initialise src in L2
+      for (int r = 0; r < N; r++)
+        for (int c = 0; c < N; c++)
+          write_float(BASE_SRC + (r*N + c)*4, SRC_VALS[r*N + c]);
+
+      // Descriptors
+      desc_in0.base_addr    = BASE_SRC;
+      desc_in0.element_size = 32;
+      desc_in0.dim          = 2;
+      desc_in0.bound[0]     = N;    desc_in0.bound[1] = N-2; desc_in0.bound[2] = 0;
+      desc_in0.stride[0]    = 4;    desc_in0.stride[1] = N*4; desc_in0.stride[2] = 0;
+      desc_in0.k_rows       = 3;    desc_in0.k_cols   = 1;
+      desc_in0.reuse_dim    = MAX_DIM;
+
+      // dst[1][1] = BASE_DST + 1*N*4 + 1*4
+      desc_out0.base_addr    = BASE_DST + N*4 + 4;
+      desc_out0.element_size = 32;
+      desc_out0.dim          = 2;
+      desc_out0.bound[0]     = N-2;  desc_out0.bound[1] = N-2; desc_out0.bound[2] = 0;
+      desc_out0.stride[0]    = 4;    desc_out0.stride[1] = N*4; desc_out0.stride[2] = 0;
+      desc_out0.k_rows       = 1;    desc_out0.k_cols   = 1;
+      desc_out0.reuse_dim    = MAX_DIM;
+
+      configured = 3'b101;  // in0 + out0
+
+      @(posedge clk); #1; start = 1; @(posedge clk); #1; start = 0;
+
+      fork
+
+        // Pop thread: consume 45 elements and verify pop order
+        begin : pop_in0
+          int cnt; cnt = 0;
+          pop_req_in0 = 1;
+          while (cnt < 45) begin
+            @(posedge clk); #1;
+            if (pop_valid_in0) begin
+              check_val($sformatf("T5 pop[%0d]", cnt), pop_data_in0, exp_pops[cnt]);
+              cnt++;
+            end
+          end
+          pop_req_in0 = 0;
+        end
+
+        // Push thread: push 9 stencil results
+        begin : push_out0
+          for (int k = 0; k < 9; k++) begin
+            while (!push_ready_out0) @(posedge clk);
+            #1;
+            push_data_out0 = EXP_DST[k];
+            push_req_out0  = 1;
+            @(posedge clk); #1;
+            push_req_out0  = 0;
+          end
+        end
+
+      join
+
+      pop_req_in0 = 0; push_req_out0 = 0;
+      check_done("T5", 150);
+
+      // Verify dst interior in L2
+      for (int i = 0; i < N-2; i++)
+        for (int j = 0; j < N-2; j++) begin
+          logic [31:0] got;
+          int addr;
+          addr = BASE_DST + (i+1)*N*4 + (j+1)*4;
+          got = read_float(addr);
+          check_val($sformatf("T5 dst[%0d][%0d]", i+1, j+1),
+                    got, EXP_DST[i*(N-2) + j]);
+        end
+    end
 
     $display("\n=== %0d passed, %0d failed ===", pass_count, fail_count);
     $finish;
