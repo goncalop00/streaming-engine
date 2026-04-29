@@ -62,8 +62,12 @@ module se_read_stream_top #(
   logic pipe_ready;
   assign pipe_ready = !fifo_full;
 
-  // Fix 5: suppress spurious address when engine not active
-  assign mem_addr = stream_en ? agu_addr : '0;
+  // Fix 5: suppress spurious address when engine not active.
+  // Also gate by !fetch_done: between the last fetch_accepted (cycle N) and
+  // FSM transition to DONE (cycle N+2), idx0 has wrapped to 0 so agu_addr
+  // points back at base. Without this gate, a downstream queue (e.g.
+  // se_top_wrap's RDQ) sees an extra spurious push on cycle N+1.
+  assign mem_addr = (stream_en && !fetch_done) ? agu_addr : '0;
 
   logic fifo_pop_en;
   assign fifo_pop_en = pop_req && !fifo_empty;
