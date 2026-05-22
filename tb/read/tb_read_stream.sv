@@ -40,6 +40,7 @@ module tb_read_stream;
     .clk(clk), .rst_n(rst_n), .desc(desc),
     .start(start), .done(done),
     .mem_addr(mem_addr), .mem_rdata(mem_rdata),
+    .mem_rvalid(1'b1),  // 0-latency model: response always valid
     .pop_req(pop_req), .pop_data(pop_data), .pop_valid(pop_valid)
   );
 

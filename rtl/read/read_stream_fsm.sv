@@ -56,4 +56,14 @@ module read_stream_fsm (
     end
   end
 
+`ifdef SE_DEBUG
+  // SE start-path diagnostic — gated by SE_DEBUG
+  always @(posedge clk) begin
+    if (start)
+      $display("[SE_FSM  @%0t] start received  state=%0d → ACTIVE", $time, state);
+    if (state == STREAM_ACTIVE && fetch_done)
+      $display("[SE_FSM  @%0t] fetch_done: ACTIVE → DONE", $time);
+  end
+`endif
+
 endmodule

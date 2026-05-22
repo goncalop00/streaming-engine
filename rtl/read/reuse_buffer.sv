@@ -57,6 +57,14 @@ module reuse_buffer #(
   // Window mode: physical row index for AGU dim-1 (valid when k_rows > 1)
   output logic [31:0]       win_next_row_o,
 
+  // Memory-fetch intent — top-level uses this to gate mem_addr emission
+  // so the AGU's output only reaches the wrapper on cycles the engine is
+  // actually requesting a memory read. Without this, the AGU's combinational
+  // output during window-mode replay phases (idx0 cycling for the replay
+  // sweep) spills out as spurious mem_addr edges that the wrapper queues
+  // as ARs, inflating the AR count.
+  output logic              do_fetch_o,
+
   // Completion to FSM (L3)
   output logic              fetch_done,
 
@@ -112,6 +120,8 @@ module reuse_buffer #(
         default: do_fetch = 1'b1;
       endcase
   end
+
+  assign do_fetch_o = do_fetch;
 
   // ── fetch_complete (k_rows == 1 guard against spurious re-fire) ───────────
   logic fetch_complete;

@@ -99,12 +99,14 @@ module tb_se_top;
     .desc_in0       (desc_in0),
     .mem_addr_in0   (mem_addr_in0),
     .mem_rdata_in0  (mem_rdata_in0),
+    .mem_rvalid_in0 (1'b1),  // 0-latency model: response always valid
     .pop_req_in0    (pop_req_in0),
     .pop_data_in0   (pop_data_in0),
     .pop_valid_in0  (pop_valid_in0),
     .desc_in1       (desc_in1),
     .mem_addr_in1   (mem_addr_in1),
     .mem_rdata_in1  (mem_rdata_in1),
+    .mem_rvalid_in1 (1'b1),  // 0-latency model: response always valid
     .pop_req_in1    (pop_req_in1),
     .pop_data_in1   (pop_data_in1),
     .pop_valid_in1  (pop_valid_in1),

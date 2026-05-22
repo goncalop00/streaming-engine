@@ -48,20 +48,20 @@ module tb_fifo;
     @(posedge clk); rst_n = 1; @(posedge clk); #1;
 
     $display("\n--- Test 1: fill then drain ---");
-    for (int i = 0; i < 8; i++) begin
+    for (int i = 0; i < FIFO_DEPTH; i++) begin
       src_valid = 1; src_data = 32'(i + 1);
       @(posedge clk); #1;
     end
     src_valid = 0; @(posedge clk); #1;
-    check("full after 8 pushes",  full,  1'b1);
-    check("empty after 8 pushes", empty, 1'b0);
+    check($sformatf("full after %0d pushes",  FIFO_DEPTH), full,  1'b1);
+    check($sformatf("empty after %0d pushes", FIFO_DEPTH), empty, 1'b0);
 
-    for (int i = 0; i < 8; i++) begin
+    for (int i = 0; i < FIFO_DEPTH; i++) begin
       check_val($sformatf("pop[%0d]", i), dst_data, 32'(i + 1));
       dst_ready = 1; @(posedge clk); #1; dst_ready = 0;
     end
-    check("empty after 8 pops", empty, 1'b1);
-    check("full after 8 pops",  full,  1'b0);
+    check($sformatf("empty after %0d pops", FIFO_DEPTH), empty, 1'b1);
+    check($sformatf("full after %0d pops",  FIFO_DEPTH), full,  1'b0);
 
     $display("\n--- Test 2: concurrent push and pop ---");
     for (int i = 0; i < 4; i++) begin

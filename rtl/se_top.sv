@@ -42,6 +42,8 @@ module se_top #(
   // ── Read stream 0 memory interface ───────────────────────────────────────
   output logic [31:0]       mem_addr_in0,
   input  logic [DATA_W-1:0] mem_rdata_in0,
+  input  logic              mem_rvalid_in0,  // 0-latency TB: tie 1'b1
+  output logic              mem_ready_in0,   // R-channel ready back to backend
 
   // ── Read stream 0 STREAM.POP ──────────────────────────────────────────────
   input  logic              pop_req_in0,
@@ -54,6 +56,8 @@ module se_top #(
   // ── Read stream 1 memory interface ───────────────────────────────────────
   output logic [31:0]       mem_addr_in1,
   input  logic [DATA_W-1:0] mem_rdata_in1,
+  input  logic              mem_rvalid_in1,  // 0-latency TB: tie 1'b1
+  output logic              mem_ready_in1,   // R-channel ready back to backend
 
   // ── Read stream 1 STREAM.POP ──────────────────────────────────────────────
   input  logic              pop_req_in1,
@@ -89,30 +93,34 @@ module se_top #(
 
   // ── Read stream 0 ─────────────────────────────────────────────────────────
   se_read_stream_top #(.DATA_W(DATA_W)) u_in0 (
-    .clk       (clk),
-    .rst_n     (rst_n),
-    .desc      (desc_in0),
-    .start     (start),
-    .done      (done_in0),
-    .mem_addr  (mem_addr_in0),
-    .mem_rdata (mem_rdata_in0),
-    .pop_req   (pop_req_in0),
-    .pop_data  (pop_data_in0),
-    .pop_valid (pop_valid_in0)
+    .clk        (clk),
+    .rst_n      (rst_n),
+    .desc       (desc_in0),
+    .start      (start),
+    .done       (done_in0),
+    .mem_addr   (mem_addr_in0),
+    .mem_rdata  (mem_rdata_in0),
+    .mem_rvalid (mem_rvalid_in0),
+    .mem_ready  (mem_ready_in0),
+    .pop_req    (pop_req_in0),
+    .pop_data   (pop_data_in0),
+    .pop_valid  (pop_valid_in0)
   );
 
   // ── Read stream 1 ─────────────────────────────────────────────────────────
   se_read_stream_top #(.DATA_W(DATA_W)) u_in1 (
-    .clk       (clk),
-    .rst_n     (rst_n),
-    .desc      (desc_in1),
-    .start     (start),
-    .done      (done_in1),
-    .mem_addr  (mem_addr_in1),
-    .mem_rdata (mem_rdata_in1),
-    .pop_req   (pop_req_in1),
-    .pop_data  (pop_data_in1),
-    .pop_valid (pop_valid_in1)
+    .clk        (clk),
+    .rst_n      (rst_n),
+    .desc       (desc_in1),
+    .start      (start),
+    .done       (done_in1),
+    .mem_addr   (mem_addr_in1),
+    .mem_rdata  (mem_rdata_in1),
+    .mem_rvalid (mem_rvalid_in1),
+    .mem_ready  (mem_ready_in1),
+    .pop_req    (pop_req_in1),
+    .pop_data   (pop_data_in1),
+    .pop_valid  (pop_valid_in1)
   );
 
   // ── Write stream 0 ────────────────────────────────────────────────────────

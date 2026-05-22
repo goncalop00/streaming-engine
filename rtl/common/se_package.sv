@@ -4,7 +4,7 @@ package se_pkg;
 
 // ── Constants ────────────────────────────────────────────────────────────
 localparam int MAX_DIM             = 3;
-localparam int FIFO_DEPTH          = 8;
+localparam int FIFO_DEPTH          = 32;
 localparam int MAX_REUSE_BUF_ELEMS = 2048;
 localparam int NUM_READ_STREAMS    = 2;
 localparam int NUM_WRITE_STREAMS   = 1;

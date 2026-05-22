@@ -23,7 +23,6 @@ RTL_COMMON = rtl/common/se_package.sv  \
 
 RTL_READ   = $(RTL_COMMON)                        \
              rtl/read/read_stream_fsm.sv           \
-             rtl/read/read_stream.sv               \
              rtl/read/reuse_buffer.sv              \
              rtl/read/se_read_stream_top.sv
 

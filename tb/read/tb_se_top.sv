@@ -36,16 +36,17 @@ module tb_se_top;
 
   // ── DUT: se_read_stream (placeholder for se_top in V3+) ──────────────────
   se_read_stream_top #(.DATA_W(32)) dut (
-    .clk       (clk),
-    .rst_n     (rst_n),
-    .desc      (desc),
-    .start     (start),
-    .done      (done),
-    .mem_addr  (mem_addr),
-    .mem_rdata (mem_rdata),
-    .pop_req   (pop_req),
-    .pop_data  (pop_data),
-    .pop_valid (pop_valid)
+    .clk        (clk),
+    .rst_n      (rst_n),
+    .desc       (desc),
+    .start      (start),
+    .done       (done),
+    .mem_addr   (mem_addr),
+    .mem_rdata  (mem_rdata),
+    .mem_rvalid (1'b1),     // 0-latency model: response always valid
+    .pop_req    (pop_req),
+    .pop_data   (pop_data),
+    .pop_valid  (pop_valid)
   );
 
   assign mem_rdata = {l2_mem[mem_addr+3],
