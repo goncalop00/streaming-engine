@@ -734,6 +734,136 @@ module tb_reuse_buffer;
     check("T25 all_done_r=1 after replay complete", dut.all_done_r, 1'b1);
     check("T25 fetch_done=1", fetch_done, 1'b1);
 
+    // ═══════════════════════════════════════════════════════════════════════
+    // V3 Tests — 2D-reuse path (reuse_dim=2, dim=3)
+    //
+    // Exercises the 2026-06-12 fix that captures a full bound[0]*bound[1]
+    // plane during fill and replays it on each outer-i iteration. Before
+    // the fix, the fill wrote reuse_buf[idx0] only, so successive idx1
+    // passes overwrote earlier writes; on first replay buf[0] held the
+    // last j-column, not the first.
+    //
+    // is_2d_reuse activates when k_rows==1, reuse_dim==2, dim==3.
+    // ═══════════════════════════════════════════════════════════════════════
+
+    // ── Test 26: fill linearization (reuse_dim=2, dim=3, bound={3,2,2}) ───
+    // Plane = 3*2 = 6 unique values. Fill writes buf[0..5] in AGU order:
+    //   (k=0,j=0)→buf[0], (k=1,j=0)→buf[1], (k=2,j=0)→buf[2],
+    //   (k=0,j=1)→buf[3], (k=1,j=1)→buf[4], (k=2,j=1)→buf[5].
+    // Replay then replays buf[0..5] once more for outer-i=1 (since bound[2]=2).
+    // Total stream: 6 fetch + 6 replay = 12 pops.
+    test_id = 26;
+    $display("\n--- Test 26: 2D-reuse fill linearization (reuse_dim=2) ---");
+    do_reset(); set_desc(3, 2, 2, 3, 4, 12, 0);
+    desc.reuse_dim = 2;
+    #1;  // let always_comb settle on new desc
+    // Initially: do_fetch=1 (idx2=0)
+    check("T26 do_fetch=1 at start (idx2=0)", dut.do_fetch, 1'b1);
+    check("T26 is_2d_reuse=1", dut.is_2d_reuse, 1'b1);
+    check32("T26 fill_size_2d = 6", dut.fill_size_2d, 32'd6);
+    // Fetch 6 elements — fill captures the full (k,j) plane
+    for (int i = 0; i < 6; i++) begin
+      src_valid = 1; src_data = 32'hE000 + 32'(i);
+      @(posedge clk); #1;
+    end
+    src_valid = 0;
+    // After fill: write_ptr_2d resets to 0, fetch_complete=1, idx2 bumped to 1
+    check32("T26 buf[0]=0xE000 (k=0,j=0)", dut.reuse_buf[0], 32'hE000);
+    check32("T26 buf[1]=0xE001 (k=1,j=0)", dut.reuse_buf[1], 32'hE001);
+    check32("T26 buf[2]=0xE002 (k=2,j=0)", dut.reuse_buf[2], 32'hE002);
+    check32("T26 buf[3]=0xE003 (k=0,j=1)", dut.reuse_buf[3], 32'hE003);
+    check32("T26 buf[4]=0xE004 (k=1,j=1)", dut.reuse_buf[4], 32'hE004);
+    check32("T26 buf[5]=0xE005 (k=2,j=1)", dut.reuse_buf[5], 32'hE005);
+    check("T26 fetch_complete=1 after fill", dut.fetch_complete, 1'b1);
+    check32("T26 idx2 bumped to 1 (do_fetch deasserts)", idx2, 32'd1);
+    check("T26 do_fetch=0 after fill", dut.do_fetch, 1'b0);
+    check("T26 replay_accepted=1 ready for outer-i=1", dut.replay_accepted, 1'b1);
+    check32("T26 replay_ptr_2d=0 at replay start", dut.replay_ptr_2d, 32'd0);
+    // First replay element: dst_data=buf[0]=0xE000 (combinational)
+    check32("T26 replay[0]=buf[0]=0xE000", dst_data, 32'hE000);
+    // Walk the 6-element replay
+    @(posedge clk); #1; check32("T26 replay_ptr_2d=1", dut.replay_ptr_2d, 32'd1);
+                        check32("T26 replay[1]=0xE001", dst_data, 32'hE001);
+    @(posedge clk); #1; check32("T26 replay_ptr_2d=2", dut.replay_ptr_2d, 32'd2);
+    @(posedge clk); #1; check32("T26 replay_ptr_2d=3", dut.replay_ptr_2d, 32'd3);
+    @(posedge clk); #1; check32("T26 replay_ptr_2d=4", dut.replay_ptr_2d, 32'd4);
+    @(posedge clk); #1; check32("T26 replay_ptr_2d=5 (last_replay_2d)", dut.replay_ptr_2d, 32'd5);
+                        check32("T26 replay[5]=0xE005", dst_data, 32'hE005);
+    // Next posedge: last_replay_2d && last_dim2 → all_done_now fires
+    @(posedge clk); #1;
+    check("T26 all_done_r=1 after full replay of outer-i=1", dut.all_done_r, 1'b1);
+    check("T26 fetch_done=1", fetch_done, 1'b1);
+    check32("T26 replay_ptr_2d wrapped to 0", dut.replay_ptr_2d, 32'd0);
+
+    // ── Test 27: 3-outer 2D-reuse (bound={2,2,3}) ─────────────────────────
+    // bound[2]=3 means 1 fill + 2 replay passes. Catches off-by-one in
+    // the last_dim2 termination of the 2D replay.
+    test_id = 27;
+    $display("\n--- Test 27: 2D-reuse with bound[2]=3 outer iters ---");
+    do_reset(); set_desc(2, 2, 3, 3, 4, 8, 0);
+    desc.reuse_dim = 2;
+    #1;
+    check32("T27 fill_size_2d = 4", dut.fill_size_2d, 32'd4);
+    // Fetch 4 elements (one plane)
+    for (int i = 0; i < 4; i++) begin
+      src_valid = 1; src_data = 32'hF100 + 32'(i);
+      @(posedge clk); #1;
+    end
+    src_valid = 0;
+    check("T27 fetch_complete=1 after fill", dut.fetch_complete, 1'b1);
+    check32("T27 idx2 bumped to 1", idx2, 32'd1);
+    // Replay pass 1 (outer-i=1): 4 pops, replay_ptr_2d 0→1→2→3→wrap, idx2→2
+    repeat(4) @(posedge clk); #1;
+    check32("T27 idx2=2 after first replay pass", idx2, 32'd2);
+    check32("T27 replay_ptr_2d wrapped to 0", dut.replay_ptr_2d, 32'd0);
+    check("T27 all_done_r=0 mid-stream (one more pass)", dut.all_done_r, 1'b0);
+    // Replay pass 2 (outer-i=2): on the 4th pop, all_done_now must fire
+    repeat(4) @(posedge clk); #1;
+    check("T27 all_done_r=1 after final replay pass", dut.all_done_r, 1'b1);
+    check("T27 fetch_done=1", fetch_done, 1'b1);
+
+    // ── Test 28: backpressure during 2D-reuse replay ──────────────────────
+    // Stall during replay; replay_ptr_2d must freeze and resume cleanly.
+    test_id = 28;
+    $display("\n--- Test 28: 2D-reuse backpressure during replay ---");
+    do_reset(); set_desc(2, 2, 2, 3, 4, 8, 0);
+    desc.reuse_dim = 2;
+    // Fill plane (4 elements)
+    for (int i = 0; i < 4; i++) begin
+      src_valid = 1; src_data = 32'h9000 + 32'(i);
+      @(posedge clk); #1;
+    end
+    src_valid = 0;
+    check("T28 fetch_complete=1", dut.fetch_complete, 1'b1);
+    // Replay 2 pops, then stall
+    @(posedge clk); #1; check32("T28 replay_ptr_2d=1", dut.replay_ptr_2d, 32'd1);
+    @(posedge clk); #1; check32("T28 replay_ptr_2d=2", dut.replay_ptr_2d, 32'd2);
+    dst_ready = 0; #1;
+    check("T28 replay_accepted=0 when stalled", dut.replay_accepted, 1'b0);
+    @(posedge clk); #1; check32("T28 replay_ptr_2d frozen at 2", dut.replay_ptr_2d, 32'd2);
+    @(posedge clk); #1; check32("T28 replay_ptr_2d still frozen", dut.replay_ptr_2d, 32'd2);
+    // Release and drain
+    dst_ready = 1; #1;
+    check32("T28 dst_data=buf[2]=0x9002 on release", dst_data, 32'h9002);
+    @(posedge clk); #1; check32("T28 replay_ptr_2d=3 after release", dut.replay_ptr_2d, 32'd3);
+    @(posedge clk); #1;  // last_replay_2d fires; all_done_now eligible
+    check("T28 all_done_r=1 after drain", dut.all_done_r, 1'b1);
+
+    // ── Test 29: V2 legacy path still works (regression guard) ────────────
+    // Re-run T22 in compressed form to confirm the 2D-reuse code didn't
+    // disturb reuse_dim=1 / dim=2 behaviour.
+    test_id = 29;
+    $display("\n--- Test 29: legacy reuse_dim=1 regression ---");
+    do_reset(); set_desc(4, 2, 0, 2, 4, 16, 0);
+    desc.reuse_dim = 1;
+    #1;
+    check("T29 is_2d_reuse=0 (regression)", dut.is_2d_reuse, 1'b0);
+    push_n(4, 32'h7000);
+    check32("T29 replay_ptr=0 after fetch", dut.replay_ptr, 32'd0);
+    check32("T29 replay[0]=0x7000", dst_data, 32'h7000);
+    repeat(4) @(posedge clk); #1;
+    check("T29 all_done_r=1 (legacy path)", dut.all_done_r, 1'b1);
+
     // ── Summary ──────────────────────────────────────────────────────────────
     $display("\n=== %0d passed, %0d failed ===", pass_count, fail_count);
     $finish;

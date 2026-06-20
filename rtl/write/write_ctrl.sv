@@ -61,6 +61,17 @@ module write_ctrl #(
   input  logic [$clog2(FIFO_DEPTH):0] fifo_cnt,
   input  logic              fifo_empty,
 
+  // Backend readiness for a new write (= backend WR_IDLE). Without this
+  // gate, mem_we pulses asserted by write_ctrl while the backend is busy
+  // (WR_AW / WR_W / WR_B for a previous burst) are silently dropped:
+  // the backend ignores wr_valid_i outside WR_IDLE, but write_ctrl still
+  // drains the FIFO and advances idx0. The lost write is what made the
+  // partial-burst flush at the end of a stream emit at the next address
+  // (post-loss eng_cnt_q=0, wr_addr_i misaligned), tripping the A3
+  // assertion on jac1d SMALL/MEDIUM where window-mode pop pacing put
+  // pushes 116-117 inside the backend's burst-28 processing window.
+  input  logic              mem_we_ready_i,
+
   // Descriptor
   input var stream_desc_t   desc,
 
@@ -91,6 +102,7 @@ module write_ctrl #(
                        (elements_remaining < 32'(BURST_LEN));
 
   assign write_accepted = stream_en && !fifo_empty && !write_complete &&
+                          mem_we_ready_i &&
                           (burst_ready || flush_mode || burst_in_progress);
 
   // ── burst_in_progress latch ───────────────────────────────────────────────

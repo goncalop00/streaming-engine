@@ -110,16 +110,17 @@ module tb_se_top;
     .pop_req_in1    (pop_req_in1),
     .pop_data_in1   (pop_data_in1),
     .pop_valid_in1  (pop_valid_in1),
-    .desc_out0      (desc_out0),
-    .mem_addr_out0  (mem_addr_out0),
-    .mem_wdata_out0 (mem_wdata_out0),
-    .mem_we_out0    (mem_we_out0),
-    .push_req_out0  (push_req_out0),
-    .push_data_out0 (push_data_out0),
-    .push_ready_out0(push_ready_out0),
-    .done_in0       (done_in0),
-    .done_in1       (done_in1),
-    .done_out0      (done_out0)
+    .desc_out0          (desc_out0),
+    .mem_addr_out0      (mem_addr_out0),
+    .mem_wdata_out0     (mem_wdata_out0),
+    .mem_we_out0        (mem_we_out0),
+    .mem_we_ready_out0  (1'b1),  // 0-latency memory model: always ready
+    .push_req_out0      (push_req_out0),
+    .push_data_out0     (push_data_out0),
+    .push_ready_out0    (push_ready_out0),
+    .done_in0           (done_in0),
+    .done_in1           (done_in1),
+    .done_out0          (done_out0)
   );
 
   // ── 0-latency memory model ────────────────────────────────────────────────

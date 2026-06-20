@@ -26,18 +26,19 @@ module tb_write_stream;
   write_perf_t       perf;
 
   se_write_stream_top #(.DATA_W(32), .BURST_LEN(4)) dut (
-    .clk        (clk),
-    .rst_n      (rst_n),
-    .desc       (desc),
-    .start      (start),
-    .done       (done),
-    .mem_addr   (mem_addr),
-    .mem_wdata  (mem_wdata),
-    .mem_we     (mem_we),
-    .push_req   (push_req),
-    .push_data  (push_data),
-    .push_ready (push_ready),
-    .perf       (perf)
+    .clk          (clk),
+    .rst_n        (rst_n),
+    .desc         (desc),
+    .start        (start),
+    .done         (done),
+    .mem_addr     (mem_addr),
+    .mem_wdata    (mem_wdata),
+    .mem_we       (mem_we),
+    .mem_we_ready (1'b1),  // 0-latency memory model: always ready
+    .push_req     (push_req),
+    .push_data    (push_data),
+    .push_ready   (push_ready),
+    .perf         (perf)
   );
 
   // ── Memory capture ────────────────────────────────────────────────────────

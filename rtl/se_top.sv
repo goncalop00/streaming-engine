@@ -71,6 +71,9 @@ module se_top #(
   output logic [31:0]       mem_addr_out0,
   output logic [DATA_W-1:0] mem_wdata_out0,
   output logic              mem_we_out0,
+  // Backend WR_IDLE: gates write_accepted inside write_ctrl so writes are
+  // not silently dropped when the backend is processing an earlier burst.
+  input  logic              mem_we_ready_out0,
 
   // ── Write stream 0 STREAM.PUSH ────────────────────────────────────────────
   input  logic              push_req_out0,
@@ -91,12 +94,29 @@ module se_top #(
                 (done_in1  || !configured[1]) &&
                 (done_out0 || !configured[2]);
 
+  // ── Per-stream start gating (2026-06-14) ──────────────────────────────────
+  // Originally start fanned unconditionally to all three streams, causing
+  // unused streams (e.g. in1 when configured=001 or 101) to transition
+  // IDLE→ACTIVE on the first start and stay ACTIVE forever (fetch_done
+  // never fires for a stream whose descriptor is zero, since the AGU's
+  // last-element predicates never become true). When a later kernel finally
+  // configured that stream (e.g. atax-dual writing in1's real descriptor),
+  // the start pulse arrived with the FSM already in ACTIVE, the reuse_buffer
+  // counters reset cleanly, but a spurious AR may have leaked from the
+  // pre-start cycle while the descriptor was being written. Gating start
+  // by configured[i] keeps unused streams in IDLE, eliminating both the
+  // spurious AR and the lingering ACTIVE state.
+  logic start_in0, start_in1, start_out0;
+  assign start_in0  = start && configured[0];
+  assign start_in1  = start && configured[1];
+  assign start_out0 = start && configured[2];
+
   // ── Read stream 0 ─────────────────────────────────────────────────────────
   se_read_stream_top #(.DATA_W(DATA_W)) u_in0 (
     .clk        (clk),
     .rst_n      (rst_n),
     .desc       (desc_in0),
-    .start      (start),
+    .start      (start_in0),
     .done       (done_in0),
     .mem_addr   (mem_addr_in0),
     .mem_rdata  (mem_rdata_in0),
@@ -112,7 +132,7 @@ module se_top #(
     .clk        (clk),
     .rst_n      (rst_n),
     .desc       (desc_in1),
-    .start      (start),
+    .start      (start_in1),
     .done       (done_in1),
     .mem_addr   (mem_addr_in1),
     .mem_rdata  (mem_rdata_in1),
@@ -125,18 +145,19 @@ module se_top #(
 
   // ── Write stream 0 ────────────────────────────────────────────────────────
   se_write_stream_top #(.DATA_W(DATA_W), .BURST_LEN(BURST_LEN)) u_out0 (
-    .clk        (clk),
-    .rst_n      (rst_n),
-    .desc       (desc_out0),
-    .start      (start),
-    .done       (done_out0),
-    .mem_addr   (mem_addr_out0),
-    .mem_wdata  (mem_wdata_out0),
-    .mem_we     (mem_we_out0),
-    .push_req   (push_req_out0),
-    .push_data  (push_data_out0),
-    .push_ready (push_ready_out0),
-    .perf       (perf_out0)
+    .clk          (clk),
+    .rst_n        (rst_n),
+    .desc         (desc_out0),
+    .start        (start_out0),
+    .done         (done_out0),
+    .mem_addr     (mem_addr_out0),
+    .mem_wdata    (mem_wdata_out0),
+    .mem_we       (mem_we_out0),
+    .mem_we_ready (mem_we_ready_out0),
+    .push_req     (push_req_out0),
+    .push_data    (push_data_out0),
+    .push_ready   (push_ready_out0),
+    .perf         (perf_out0)
   );
 
 endmodule

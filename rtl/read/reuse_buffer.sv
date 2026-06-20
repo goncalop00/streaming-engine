@@ -78,8 +78,28 @@ module reuse_buffer #(
   // ── k_rows == 1: replay pointer ───────────────────────────────────────────
   logic [31:0] replay_ptr;
 
+  // ── Fill linearization for reuse_dim==2, 3D (2026-06-12) ──────────────────
+  // For reuse_dim==2 with 3D bound, the fill captures one full (k,j) plane =
+  // bound[0]*bound[1] unique values. The original code wrote reuse_buf[idx0]
+  // only, which caused successive j-passes to overwrite the same idx0 slots
+  // and the buffer ended up with only the LAST j-column. write_ptr_2d gives
+  // every fetched value a distinct slot during the fill, and replay_ptr_2d
+  // walks the same flat range during replay so multiple outer-i replays read
+  // the complete plane. Both pointers are bypassed for reuse_dim<2 (where
+  // the legacy single-row replay path is correct and well-tested).
+  logic is_2d_reuse;
+  assign is_2d_reuse = (desc.k_rows <= 1) && (desc.reuse_dim == 32'd2)
+                                          && (desc.dim       == 32'd3);
+
+  logic [31:0] fill_size_2d;
+  assign fill_size_2d = desc.bound[0] * desc.bound[1];
+
+  logic [31:0] write_ptr_2d;
+  logic [31:0] replay_ptr_2d;
+
   logic [DATA_W-1:0] buf_rdata;
-  always_comb buf_rdata = reuse_buf[replay_ptr];
+  always_comb buf_rdata = is_2d_reuse ? reuse_buf[replay_ptr_2d]
+                                      : reuse_buf[replay_ptr];
 
   // ── Window mode (k_rows > 1) state ────────────────────────────────────────
   logic [31:0] win_next_row;     // physical input row index being fetched
@@ -146,6 +166,12 @@ module reuse_buffer #(
   assign last_row        = last_dim1 && last_dim2;
   assign last_win_row    = (win_out_row == desc.k_rows - 1);
 
+  // 2D-reuse markers (reuse_dim==2, dim==3): fill spans bound[0]*bound[1]
+  // unique values; one replay pass = one (k,j) plane.
+  logic last_fill_2d, last_replay_2d;
+  assign last_fill_2d   = is_2d_reuse && (write_ptr_2d  == fill_size_2d - 1);
+  assign last_replay_2d = is_2d_reuse && (replay_ptr_2d == fill_size_2d - 1);
+
   // ── fetch_accepted ────────────────────────────────────────────────────────
   logic fetch_accepted;
   assign fetch_accepted = src_valid && src_ready && do_fetch &&
@@ -179,8 +205,9 @@ module reuse_buffer #(
   // ── all_done_now ──────────────────────────────────────────────────────────
   logic all_done_now;
   assign all_done_now =
-    (fetch_accepted      && last_col        && last_row && (desc.k_rows <= 1)) ||
-    (replay_accepted     && last_replay_col && last_row                       ) ||
+    (fetch_accepted      && last_col        && last_row && (desc.k_rows <= 1) && !is_2d_reuse) ||
+    (replay_accepted     && last_replay_col && last_row                       && !is_2d_reuse) ||
+    (replay_accepted     && last_replay_2d  && last_dim2                      &&  is_2d_reuse) ||
     (win_replay_accepted && last_col        && last_win_row && last_row       );
 
   // ── Sequential: counters and state ────────────────────────────────────────
@@ -190,6 +217,8 @@ module reuse_buffer #(
       idx1             <= '0;
       idx2             <= '0;
       replay_ptr       <= '0;
+      write_ptr_2d     <= '0;
+      replay_ptr_2d    <= '0;
       fetch_complete   <= 1'b0;
       all_done_r       <= 1'b0;
       win_next_row     <= '0;
@@ -202,6 +231,8 @@ module reuse_buffer #(
       idx1             <= '0;
       idx2             <= '0;
       replay_ptr       <= '0;
+      write_ptr_2d     <= '0;
+      replay_ptr_2d    <= '0;
       fetch_complete   <= 1'b0;
       all_done_r       <= 1'b0;
       win_next_row     <= '0;
@@ -234,8 +265,46 @@ module reuse_buffer #(
           idx0 <= idx0 + 1;
         end
 
+      end else if (is_2d_reuse) begin
+        // ── 2D-reuse fetch (k_rows==1, reuse_dim==2, dim==3) ───────────────
+        // Captures one full (k,j) plane = bound[0]*bound[1] unique values
+        // into reuse_buf[0..fill_size_2d-1]. idx2 stays at 0 the whole time
+        // so do_fetch stays asserted; once write_ptr_2d hits fill_size_2d-1,
+        // mark fetch_complete and bump idx2 to 1 so replay engages.
+        assert (write_ptr_2d < MAX_REUSE_BUF_ELEMS)
+          else $fatal(1, "reuse_buffer(2d): write_ptr_2d=%0d exceeds MAX=%0d",
+                      write_ptr_2d, MAX_REUSE_BUF_ELEMS);
+
+        reuse_buf[write_ptr_2d] <= src_data;
+
+        if (last_fill_2d) begin
+          // Fill complete. Park idx0/idx1 so replay's last_replay_col/last_dim1
+          // checks behave correctly; bump idx2 to 1 so do_fetch deasserts.
+          write_ptr_2d   <= '0;
+          fetch_complete <= 1'b1;
+          idx0           <= '0;
+          idx1           <= '0;
+          idx2           <= 32'd1;
+        end else begin
+          write_ptr_2d <= write_ptr_2d + 1'b1;
+          // Track AGU sequence for last_col / last_dim1 consistency. The
+          // exact values aren't used for buffer addressing in the 2D-reuse
+          // path — we only need them to roll the same way the AGU does
+          // so external observers (perf counters, debug) see the right idx.
+          if (last_col) begin
+            idx0 <= '0;
+            if (last_dim1) begin
+              idx1 <= '0;
+            end else begin
+              idx1 <= idx1 + 1'b1;
+            end
+          end else begin
+            idx0 <= idx0 + 1'b1;
+          end
+        end
+
       end else begin
-        // ── Normal fetch (k_rows == 1) ──────────────────────────────────────
+        // ── Normal fetch (k_rows == 1, legacy reuse_dim<=1 path) ───────────
         assert (idx0 < MAX_REUSE_BUF_ELEMS)
           else $fatal(1, "reuse_buffer: idx0=%0d exceeds MAX=%0d",
                       idx0, MAX_REUSE_BUF_ELEMS);
@@ -260,19 +329,33 @@ module reuse_buffer #(
       end
 
     end else if (replay_accepted) begin
-      // ── k_rows == 1 replay ──────────────────────────────────────────────
-      if (last_replay_col) begin
-        replay_ptr <= '0;
-        if (!last_row) begin
-          if (last_dim1) begin
-            idx1 <= '0;
+      if (is_2d_reuse) begin
+        // ── 2D-reuse replay (reuse_dim==2, dim==3) ─────────────────────────
+        // Walk reuse_buf[0..fill_size_2d-1] in order; on wrap, advance idx2
+        // (outer-i). Completion when idx2 reaches bound[2]-1 and we wrap.
+        if (last_replay_2d) begin
+          replay_ptr_2d <= '0;
+          if (!last_dim2) begin
             idx2 <= idx2 + 1'b1;
-          end else begin
-            idx1 <= idx1 + 1'b1;
           end
+        end else begin
+          replay_ptr_2d <= replay_ptr_2d + 1'b1;
         end
       end else begin
-        replay_ptr <= replay_ptr + 1'b1;
+        // ── Legacy k_rows == 1 replay (reuse_dim<=1) ───────────────────────
+        if (last_replay_col) begin
+          replay_ptr <= '0;
+          if (!last_row) begin
+            if (last_dim1) begin
+              idx1 <= '0;
+              idx2 <= idx2 + 1'b1;
+            end else begin
+              idx1 <= idx1 + 1'b1;
+            end
+          end
+        end else begin
+          replay_ptr <= replay_ptr + 1'b1;
+        end
       end
 
       if (all_done_now) all_done_r <= 1'b1;

@@ -42,6 +42,10 @@ module se_write_stream_top #(
   output logic [31:0]       mem_addr,
   output logic [DATA_W-1:0] mem_wdata,
   output logic              mem_we,
+  // Backpressure from AXI backend (= backend WR_IDLE). Drives the new
+  // write_ctrl gate that prevents lost writes when the backend is busy
+  // processing a previous burst.
+  input  logic              mem_we_ready,
 
   // STREAM.PUSH from core
   input  logic              push_req,
@@ -113,6 +117,7 @@ module se_write_stream_top #(
     .stream_en      (stream_en),
     .fifo_cnt       (fifo_cnt),
     .fifo_empty     (fifo_empty),
+    .mem_we_ready_i (mem_we_ready),
     .desc           (desc),
     .write_accepted (write_accepted),
     .idx0           (idx0),
