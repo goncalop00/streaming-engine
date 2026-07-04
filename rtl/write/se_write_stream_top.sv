@@ -1,18 +1,16 @@
-// se_write_stream_top.sv — Integration Wrapper (V3 write stream)
+// se_write_stream_top.sv — write-stream wrapper.
 //
-// Pure wiring wrapper — no sequential logic, no datapath decisions.
-// All control logic lives in write_ctrl (L2.2).
-//
-// Layer structure:
-//   L3    write_stream_fsm  — lifecycle (stream_en, done)
-//   L2.1  write_stream      — memory adapter (combinational, no clock)
-//   L2.2  write_ctrl        — burst coalescing, counters, completion, perf
-//   AGU   se_agu            — address computation (unchanged)
-//   L1    se_fifo           — elastic decoupling (push = core, pop = engine)
+// Pure wiring wrapper: no sequential logic, no datapath decisions. It wires
+// together the write-stream modules, with all control logic in write_ctrl:
+//   write_stream_fsm — lifecycle (stream_en, done)
+//   write_stream     — memory adapter (combinational, no clock)
+//   write_ctrl       — burst coalescing, counters, completion, perf
+//   se_agu           — address computation
+//   se_fifo          — decoupling queue (push = core, pop = engine)
 //
 // Signal routing loop (closed here only):
 //   write_ctrl → {idx0,idx1,idx2} → se_agu → agu_addr
-//   stream_en ? agu_addr : '0 → mem_addr  (fix-5: suppress idle address)
+//   stream_en ? agu_addr : '0 → mem_addr
 //
 // write_ctrl.write_accepted closes two loops simultaneously:
 //   → se_fifo.dst_ready    (pop one element per accepted write)
@@ -75,10 +73,10 @@ module se_write_stream_top #(
   logic [31:0] agu_addr;
   logic [31:0] idx0, idx1, idx2;
 
-  // Fix-5: suppress address when engine not active
+  // Suppress address when the stream is inactive
   assign mem_addr = stream_en ? agu_addr : '0;
 
-  // ── L3: FSM ───────────────────────────────────────────────────────────────
+  // ── FSM ────────────────────────────────────────────────────────────────────
   write_stream_fsm u_fsm (
     .clk        (clk),
     .rst_n      (rst_n),
@@ -101,7 +99,7 @@ module se_write_stream_top #(
     .fetch_addr (agu_addr)
   );
 
-  // ── L2.1: write_stream adapter ────────────────────────────────────────────
+  // ── write_stream adapter ───────────────────────────────────────────────
   write_stream #(.DATA_W(DATA_W)) u_ws (
     .write_accepted (write_accepted),
     .fifo_head      (fifo_head),
@@ -109,7 +107,7 @@ module se_write_stream_top #(
     .mem_we         (mem_we)
   );
 
-  // ── L2.2: write_ctrl ──────────────────────────────────────────────────────
+  // ── write_ctrl ─────────────────────────────────────────────────────────
   write_ctrl #(.BURST_LEN(BURST_LEN)) u_wc (
     .clk            (clk),
     .rst_n          (rst_n),
@@ -127,7 +125,7 @@ module se_write_stream_top #(
     .perf           (perf)
   );
 
-  // ── L1: FIFO ──────────────────────────────────────────────────────────────
+  // ── FIFO ───────────────────────────────────────────────────────────────────
   // Push side: core (push_en). Pop side: engine (write_accepted).
   // srst on start — flushes stale entries on re-arm.
   // cnt_out feeds write_ctrl.fifo_cnt for burst_ready comparison.

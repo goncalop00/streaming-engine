@@ -1,4 +1,4 @@
-// read_stream_fsm.sv — L3 Control Layer
+// read_stream_fsm.sv — lifecycle control for the read stream.
 //
 // Decides WHEN the pipeline runs, not HOW data moves.
 //
@@ -18,9 +18,8 @@
 //   stream_en — Moore decode of ACTIVE state; drives read_stream and reuse_buffer
 //   done      — Moore decode of DONE state;   signals completion to the core
 //
-// pipe_ready: backpressure summary (!fifo_full). Wired in for future scheduling
-// use (e.g. stall-on-full policy). Unused in V1 — backpressure is handled
-// entirely by the valid/ready chain in the datapath.
+// pipe_ready (= !fifo_full) is unused: back-pressure is handled entirely by
+// the valid/ready chain in the datapath.
 
 `timescale 1ns/1ps
 import se_pkg::*;

@@ -1,4 +1,4 @@
-// write_stream_fsm.sv — L3 Control Layer (write stream)
+// write_stream_fsm.sv — lifecycle control for the write stream.
 //
 // Structurally identical to read_stream_fsm. Only difference:
 //   fetch_done → write_done

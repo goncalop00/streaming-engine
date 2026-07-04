@@ -94,18 +94,11 @@ module se_top #(
                 (done_in1  || !configured[1]) &&
                 (done_out0 || !configured[2]);
 
-  // ── Per-stream start gating (2026-06-14) ──────────────────────────────────
-  // Originally start fanned unconditionally to all three streams, causing
-  // unused streams (e.g. in1 when configured=001 or 101) to transition
-  // IDLE→ACTIVE on the first start and stay ACTIVE forever (fetch_done
-  // never fires for a stream whose descriptor is zero, since the AGU's
-  // last-element predicates never become true). When a later kernel finally
-  // configured that stream (e.g. atax-dual writing in1's real descriptor),
-  // the start pulse arrived with the FSM already in ACTIVE, the reuse_buffer
-  // counters reset cleanly, but a spurious AR may have leaked from the
-  // pre-start cycle while the descriptor was being written. Gating start
-  // by configured[i] keeps unused streams in IDLE, eliminating both the
-  // spurious AR and the lingering ACTIVE state.
+  // ── Per-stream start gating ────────────────────────────────────────────────
+  // start reaches a stream only when it is configured. An unconfigured stream
+  // has a zero descriptor, so its completion predicates never fire; if it were
+  // started it would sit in ACTIVE forever and could emit a spurious AR.
+  // Gating by configured[i] keeps unused streams in IDLE.
   logic start_in0, start_in1, start_out0;
   assign start_in0  = start && configured[0];
   assign start_in1  = start && configured[1];

@@ -1,4 +1,4 @@
-// write_ctrl.sv — L2.2 Control Stage (write stream)
+// write_ctrl.sv — control stage of the write stream.
 //
 // Symmetric counterpart to reuse_buffer.sv in the read stream.
 // Owns all write stream datapath decisions and state — no storage array,
@@ -55,21 +55,17 @@ module write_ctrl #(
   input  logic rst_n,
 
   input  logic              start,       // re-arm pulse
-  input  logic              stream_en,   // from FSM (L3)
+  input  logic              stream_en,   // from FSM
 
   // FIFO status (from se_fifo)
   input  logic [$clog2(FIFO_DEPTH):0] fifo_cnt,
   input  logic              fifo_empty,
 
-  // Backend readiness for a new write (= backend WR_IDLE). Without this
-  // gate, mem_we pulses asserted by write_ctrl while the backend is busy
-  // (WR_AW / WR_W / WR_B for a previous burst) are silently dropped:
-  // the backend ignores wr_valid_i outside WR_IDLE, but write_ctrl still
-  // drains the FIFO and advances idx0. The lost write is what made the
-  // partial-burst flush at the end of a stream emit at the next address
-  // (post-loss eng_cnt_q=0, wr_addr_i misaligned), tripping the A3
-  // assertion on jac1d SMALL/MEDIUM where window-mode pop pacing put
-  // pushes 116-117 inside the backend's burst-28 processing window.
+  // Backend readiness for a new write (= backend WR_IDLE). The backend
+  // ignores a write outside WR_IDLE, so without this gate a mem_we asserted
+  // while it is busy with a previous burst would be dropped, yet write_ctrl
+  // would still drain the FIFO and advance idx0 — losing a write and
+  // misaligning the partial-burst flush at the end of the stream.
   input  logic              mem_we_ready_i,
 
   // Descriptor

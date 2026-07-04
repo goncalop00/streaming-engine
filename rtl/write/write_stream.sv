@@ -1,9 +1,6 @@
-// write_stream.sv — L2 Datapath Layer (memory adapter, write direction)
+// write_stream.sv — memory adapter, write direction. Combinational, no clock.
 //
-// Inverse of read_stream.sv. Purely combinational — no clock.
-//
-// read_stream:   mem → src_data → downstream
-// write_stream:  upstream (FIFO head) → mem_wdata → mem
+// Inverse of the read-side adapter: it drives the FIFO head out to memory.
 //
 // Data path:
 //   mem_wdata = fifo_head  (FIFO head always visible, stable between pops)

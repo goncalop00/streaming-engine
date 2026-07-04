@@ -1,17 +1,11 @@
-// se_agu.sv — Version 1 (3-term, fix 4)
-// Purely combinational. Supports up to 3 dimensions.
+// se_agu.sv — combinational address generation, up to 3 dimensions.
 //
-// fetch_addr = base_addr
-//            + idx0 * stride[0]   (dim-0: column, always active)
-//            + idx1          * stride[1]   (dim-1: row,    active when dim >= 2)
-//            + idx2          * stride[2]   (dim-2: outer,  active when dim >= 3)
+// fetch_addr = base_addr + idx0*stride0 + idx1*stride1 + idx2*stride2
+//   dim-0 (column) is always active; dim-1 and dim-2 are active when dim >= 2
+//   and dim >= 3. Unused dimensions carry a zero stride, so their term is 0.
 //
-// When dim < 2, stride[1] is 0 and idx1 is 0, so term1 = 0 with no logic cost.
-// When dim < 3, stride[2] is 0 and idx2 is 0, so term2 = 0 with no logic cost.
-// Callers should still zero unused strides in the descriptor to be safe.
-//
-// 48-bit signed intermediates prevent overflow on signed stride multiplication.
-// idx0 is cast to signed before multiply to handle negative stride[0].
+// Intermediates are 48-bit signed to hold the signed stride multiplication;
+// indices are cast to signed before the multiply so negative strides work.
 
 `timescale 1ns/1ps
 import se_pkg::*;

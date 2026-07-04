@@ -1,28 +1,20 @@
-// se_read_stream_top.sv — Integration Wrapper (V1/V2/V4, fixes applied)
+// se_read_stream_top.sv — read-stream wrapper.
 //
-// Fix 1 (spurious fetch):   accepted gated by !fetch_done in reuse_buffer
-// Fix 2 (start re-arm):     start routed to reuse_buffer for counter reset
-// Fix 4 (dim=3 support):    idx2 counter added in reuse_buffer; stride2
-//                            added to se_agu; last_row covers all 3 dims
-// Fix 5 (AGU idle address): mem_addr gated by stream_en && !fetch_done
-//                            (PULP integration: prevents spurious extra push
-//                            on the cycle after the last fetch_accepted, when
-//                            idx0 has wrapped to 0 and stream_en is still 1)
-// V4   (window mode):       win_next_row from reuse_buffer muxed into AGU
-//                            idx1 when k_rows > 1 (else idx1 directly)
+// Wires together the four read-stream modules and holds no sequential logic
+// of its own:
+//   read_stream_fsm — lifecycle control (stream_en, done)
+//   reuse_buffer    — elastic stage (counters, storage, fetch_done)
+//   se_agu          — address computation, fed by the reuse_buffer counters
+//   se_fifo         — decoupling queue to the core
 //
-// Layer structure:
-//   L3   read_stream_fsm — lifecycle control (stream_en, done)
-//   L2.1 (inlined)       — memory adapter: src_valid = stream_en && mem_rvalid,
-//                          src_data = mem_rdata. Was a separate `read_stream`
-//                          module; reduced to three trivial assigns once the
-//                          0-latency-memory assumption was replaced by the
-//                          mem_rvalid handshake, so it lives inline here.
-//   L2.2 reuse_buffer    — elastic stage (counters, storage, fetch_done)
-//   AGU  se_agu          — address computation (fed by reuse_buffer counters)
-//   L1   se_fifo         — elastic decoupling to core
+// The memory adapter (src_valid = stream_en && mem_rvalid, src_data =
+// mem_rdata) is three combinational assigns, small enough to live inline here
+// rather than as a separate module. In window mode (k_rows > 1) win_next_row
+// from the reuse_buffer is muxed into the AGU's idx1; otherwise idx1 is used
+// directly. mem_addr is gated by stream_en && !fetch_done so the AGU's output
+// only reaches the bus while a fetch is actually wanted.
 //
-// se_fifo.cnt_out: not used by read stream — tied to open.
+// se_fifo.cnt_out is unused on the read side (only the write side needs it).
 
 `timescale 1ns/1ps
 import se_pkg::*;
@@ -56,13 +48,10 @@ module se_read_stream_top #(
   logic stream_en;
   logic fetch_done;
 
-  // L2.1 (memory adapter) — formerly the standalone `read_stream` module.
-  // Inlined here. `mem_ready` is now driven back to the AXI backend so the
-  // R-channel handshake is spec-compliant: AXI master holds R-data until
-  // the reuse_buffer/FIFO has space. Previously the backend asserted
-  // r_ready=1 unconditionally, silently dropping R-beats whenever the
-  // downstream FIFO was full — causing the in0 AGU to deadlock at the
-  // first fifo_full event (~fetch #34 on read-bound kernels).
+  // Memory adapter (inlined). mem_ready is driven back to the AXI backend so
+  // the R-channel handshake holds R-data until the reuse_buffer/FIFO has
+  // space; without it the backend would drop R-beats on a full FIFO and the
+  // in0 AGU would deadlock at the first fifo_full event.
   logic              rs_src_valid;
   logic [DATA_W-1:0] rs_src_data;
   logic              rs_src_ready;
@@ -92,34 +81,21 @@ module se_read_stream_top #(
   logic pipe_ready;
   assign pipe_ready = !fifo_full;
 
-  // AGU-side flow control: stop generating mem_addr (and thus stop issuing
-  // ARs to the AXI master) when the FIFO can't accommodate the next R-beat.
-  // The se_axi_backend keeps at most one outstanding AR at a time, so we
-  // reserve one slot for the currently in-flight R. We only allow a new
-  // AR to be issued when fifo_cnt + 1 <= FIFO_DEPTH, i.e. fifo_cnt < FIFO_DEPTH.
-  // Subtracting one more for the AR-in-flight margin gives our gate:
-  //   fifo_cnt <= FIFO_DEPTH - 2  → safe to issue a new AR
-  // When the gate is closed, mem_addr is held at its previous value so
-  // the upstream rdq won't see a fresh push.
-  //
-  // This replaces the AXI R-channel backpressure approach: that backpressure
-  // also stalled the L2 R-channel for other masters (icache), hanging the
-  // kernel mid-FP. See 2026-05-18 debug notes in `changes`.
+  // AGU-side flow control: stop generating mem_addr (and so stop issuing ARs)
+  // when the FIFO cannot accommodate the next R-beat. The se_axi_backend keeps
+  // at most one outstanding AR, so one FIFO slot is reserved for the in-flight
+  // R; the gate fifo_cnt < FIFO_DEPTH - 1 is what remains. Gating here, rather
+  // than on the AXI R-channel, avoids stalling the shared L2 R-channel for
+  // other masters such as the icache.
   logic fifo_can_accept;
   assign fifo_can_accept = (fifo_cnt < (FIFO_DEPTH - 1));
 
-  // Fix 5: suppress spurious address when engine not active.
-  // Also gate by !fetch_done: between the last fetch_accepted (cycle N) and
-  // FSM transition to DONE (cycle N+2), idx0 has wrapped to 0 so agu_addr
-  // points back at base. Without this gate, a downstream queue (e.g.
-  // se_top_wrap's RDQ) sees an extra spurious push on cycle N+1.
-  //
-  // Window-mode (V4) extra gate by rb_do_fetch: during the window-run
-  // replay phase, idx0 cycles 0..bound[0]-1 to drive the FIFO push from
-  // the buffer, but no memory fetch is intended. agu_addr keeps changing
-  // every cycle, and without this gate the wrapper queues each change as
-  // a fresh AR. With this gate, mem_addr only carries the AGU value on
-  // cycles the engine actually wants memory data.
+  // mem_addr carries the AGU value only on cycles a memory fetch is wanted.
+  // The !fetch_done gate suppresses the spurious address in the window between
+  // the last fetch and the DONE transition, where idx0 has wrapped back to 0
+  // and agu_addr points at the base. The rb_do_fetch gate covers window-mode
+  // replay, where idx0 cycles to drive the FIFO push from the buffer but no
+  // fetch is intended; without it each agu_addr change would queue a fresh AR.
   assign mem_addr = (stream_en && !fetch_done && rb_do_fetch && fifo_can_accept) ? agu_addr : '0;
 
   logic fifo_pop_en;
@@ -127,7 +103,7 @@ module se_read_stream_top #(
   assign pop_valid   = fifo_pop_en;
   assign pop_data    = fifo_pop_data;
 
-  // ── L3: FSM ───────────────────────────────────────────────────────────────
+  // ── FSM ────────────────────────────────────────────────────────────────────
   read_stream_fsm u_fsm (
     .clk        (clk),
     .rst_n      (rst_n),
@@ -150,7 +126,7 @@ module se_read_stream_top #(
     .fetch_addr (agu_addr)
   );
 
-  // ── L2.2: reuse_buffer ────────────────────────────────────────────────────
+  // ── reuse_buffer ───────────────────────────────────────────────────────
   reuse_buffer #(.DATA_W(DATA_W)) u_rb (
     .clk           (clk),
     .rst_n         (rst_n),
@@ -172,7 +148,7 @@ module se_read_stream_top #(
     .perf          ()             // perf accessed hierarchically via dut.u_rb.perf
   );
 
-  // ── L1: FIFO ──────────────────────────────────────────────────────────────
+  // ── FIFO ───────────────────────────────────────────────────────────────────
   // cnt_out is used to gate AGU output (see fifo_can_accept above).
   se_fifo #(.DATA_W(DATA_W)) u_fifo (
     .clk       (clk),

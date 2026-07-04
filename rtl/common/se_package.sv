@@ -17,7 +17,7 @@ typedef enum logic [1:0] {
   READ_DONE  = 2'd3
 } read_fsm_t;
 
-// ── Control FSM states (L3) ───────────────────────────────────────────────
+// ── Control FSM states ─────────────────────────────────────────────────────
 typedef enum logic [1:0] {
   STREAM_IDLE   = 2'd0,
   STREAM_ACTIVE = 2'd1,

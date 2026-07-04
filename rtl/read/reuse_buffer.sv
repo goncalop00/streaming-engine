@@ -1,28 +1,21 @@
-// reuse_buffer.sv — L2.2 Datapath Layer (elastic stage) — V3
+// reuse_buffer.sv — elastic datapath stage of the read stream.
 //
-// V2 changes from V1:
-//   1. do_fetch: (idx[reuse_dim] == 0) mux. reuse_dim >= MAX_DIM → always fetch.
-//   2. replay_accepted: activated. Mutually exclusive with fetch_accepted.
-//   3. replay_ptr: advances on replay_accepted; resets at row boundary.
-//   4. all_done_r: true completion flag. fetch_done = all_done_r.
-//   5. fetch_complete: retained as guard on fetch_accepted for no-reuse streams.
-//   6. perf: performance counter struct output (reset on rst_n only).
+// Each cycle it either fetches from memory or replays from its storage,
+// driven by do_fetch (= idx[reuse_dim] == 0; always fetch when
+// reuse_dim >= MAX_DIM). Fetch and replay are mutually exclusive. replay_ptr
+// reads back stored elements during replay and resets at the row boundary.
+// Completion is the registered flag all_done_r, which drives fetch_done.
 //
-// V3 adds window mode (k_rows > 1):
-//   - k_rows rows stored in a circular buffer; write_slot = win_next_row % k_rows.
-//   - Initial fill: fetch exactly k_rows rows before entering window run.
-//   - Window run: for each output position, for each column, output k_rows
-//     elements (one per buffer slot), then slide → fetch exactly one new row.
-//   - win_next_row: physical input row index being fetched; routed to AGU as
-//     idx1 when k_rows > 1 (via win_next_row_o out of this module).
-//   - win_out_row: inner loop counter (0 .. k_rows-1) within each column.
-//   - idx1: counts output positions (0 .. bound[1]-1); still drives last_dim1.
+// Window mode (k_rows > 1) holds k_rows rows in a circular buffer
+// (write_slot = win_next_row % k_rows): an initial fill fetches k_rows rows,
+// then for each output position the run replays k_rows elements per column
+// before sliding to fetch one new row. win_next_row is the physical input row
+// being fetched, routed to the AGU's idx1 via win_next_row_o; win_out_row
+// counts rows within a column; idx1 counts output positions.
 //
-// Counter reset policy:
-//   idx0/idx1/idx2/replay_ptr/win_*/write_slot/fetch_complete/all_done_r:
-//     reset on rst_n OR start.
-//   perf counters: reset on rst_n ONLY — accumulate across re-arms.
-//   Read perf before issuing start to capture per-run values.
+// Reset policy: the iteration/window/completion state resets on rst_n or
+// start; the perf counters reset on rst_n only, accumulating across re-arms,
+// so read them before issuing start to capture per-run values.
 
 `timescale 1ns/1ps
 import se_pkg::*;
@@ -36,12 +29,12 @@ module reuse_buffer #(
   input  logic stream_en,
   input  logic start,
 
-  // From read_stream (L2.1)
+  // From the memory adapter
   input  logic              src_valid,
   input  logic [DATA_W-1:0] src_data,
   output logic              src_ready,
 
-  // To FIFO (L1)
+  // To FIFO
   output logic              dst_valid,
   output logic [DATA_W-1:0] dst_data,
   input  logic              dst_ready,
@@ -65,7 +58,7 @@ module reuse_buffer #(
   // as ARs, inflating the AR count.
   output logic              do_fetch_o,
 
-  // Completion to FSM (L3)
+  // Completion to FSM
   output logic              fetch_done,
 
   // Performance counters — hierarchical access in simulation (+acc)
@@ -78,15 +71,14 @@ module reuse_buffer #(
   // ── k_rows == 1: replay pointer ───────────────────────────────────────────
   logic [31:0] replay_ptr;
 
-  // ── Fill linearization for reuse_dim==2, 3D (2026-06-12) ──────────────────
-  // For reuse_dim==2 with 3D bound, the fill captures one full (k,j) plane =
-  // bound[0]*bound[1] unique values. The original code wrote reuse_buf[idx0]
-  // only, which caused successive j-passes to overwrite the same idx0 slots
-  // and the buffer ended up with only the LAST j-column. write_ptr_2d gives
-  // every fetched value a distinct slot during the fill, and replay_ptr_2d
-  // walks the same flat range during replay so multiple outer-i replays read
-  // the complete plane. Both pointers are bypassed for reuse_dim<2 (where
-  // the legacy single-row replay path is correct and well-tested).
+  // ── Fill linearisation for reuse_dim==2, 3D ───────────────────────────────
+  // With reuse_dim==2 the fill captures one full (k,j) plane of
+  // bound[0]*bound[1] unique values, so each fetched value needs a distinct
+  // slot: write_ptr_2d gives it one during the fill, and replay_ptr_2d walks
+  // the same flat range during replay so each outer-i pass reads the whole
+  // plane. Indexing by idx0 alone would not do, since successive j-passes
+  // would overwrite the same slots. Both pointers are bypassed for
+  // reuse_dim < 2, which uses the single-row replay path.
   logic is_2d_reuse;
   assign is_2d_reuse = (desc.k_rows <= 1) && (desc.reuse_dim == 32'd2)
                                           && (desc.dim       == 32'd3);
@@ -304,7 +296,7 @@ module reuse_buffer #(
         end
 
       end else begin
-        // ── Normal fetch (k_rows == 1, legacy reuse_dim<=1 path) ───────────
+        // ── Fetch (k_rows == 1, reuse_dim <= 1: row-reuse or no-reuse) ─────
         assert (idx0 < MAX_REUSE_BUF_ELEMS)
           else $fatal(1, "reuse_buffer: idx0=%0d exceeds MAX=%0d",
                       idx0, MAX_REUSE_BUF_ELEMS);
@@ -342,7 +334,7 @@ module reuse_buffer #(
           replay_ptr_2d <= replay_ptr_2d + 1'b1;
         end
       end else begin
-        // ── Legacy k_rows == 1 replay (reuse_dim<=1) ───────────────────────
+        // ── Replay (k_rows == 1, reuse_dim <= 1) ───────────────────────────
         if (last_replay_col) begin
           replay_ptr <= '0;
           if (!last_row) begin
