@@ -20,7 +20,6 @@ module write_stream_fsm (
   input  logic rst_n,
   input  logic start,
   input  logic write_done,   // = write_complete from top
-  input  logic pipe_ready,   // reserved — unused
   output logic stream_en,
   output logic done
 );

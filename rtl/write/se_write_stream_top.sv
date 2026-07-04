@@ -82,7 +82,6 @@ module se_write_stream_top #(
     .rst_n      (rst_n),
     .start      (start),
     .write_done (write_complete),
-    .pipe_ready (1'b1),
     .stream_en  (stream_en),
     .done       (done)
   );

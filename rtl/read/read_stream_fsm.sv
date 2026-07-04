@@ -17,9 +17,6 @@
 // Outputs:
 //   stream_en — Moore decode of ACTIVE state; drives read_stream and reuse_buffer
 //   done      — Moore decode of DONE state;   signals completion to the core
-//
-// pipe_ready (= !fifo_full) is unused: back-pressure is handled entirely by
-// the valid/ready chain in the datapath.
 
 `timescale 1ns/1ps
 import se_pkg::*;
@@ -30,7 +27,6 @@ module read_stream_fsm (
 
   input  logic start,       // one-cycle pulse: begin streaming OR re-arm from DONE
   input  logic fetch_done,    // from reuse_buffer: last element accepted
-  input  logic pipe_ready,  // = !fifo_full; unused in V1, reserved
 
   output logic stream_en,   // datapath enable
   output logic done         // completion flag

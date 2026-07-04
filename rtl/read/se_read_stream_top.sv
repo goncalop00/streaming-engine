@@ -78,9 +78,6 @@ module se_read_stream_top #(
   logic [DATA_W-1:0] fifo_pop_data;
   logic [$clog2(FIFO_DEPTH):0] fifo_cnt;
 
-  logic pipe_ready;
-  assign pipe_ready = !fifo_full;
-
   // AGU-side flow control: stop generating mem_addr (and so stop issuing ARs)
   // when the FIFO cannot accommodate the next R-beat. The se_axi_backend keeps
   // at most one outstanding AR, so one FIFO slot is reserved for the in-flight
@@ -109,7 +106,6 @@ module se_read_stream_top #(
     .rst_n      (rst_n),
     .start      (start),
     .fetch_done (fetch_done),
-    .pipe_ready (pipe_ready),
     .stream_en  (stream_en),
     .done       (done)
   );
