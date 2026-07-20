@@ -21,10 +21,25 @@
 //   T25: backpressure during replay — replay_ptr freezes when dst_ready=0,
 //        resumes from exact same position on release
 //
+// V3 tests (T30–T37): window mode (k_rows > 1), ported from an earlier
+// standalone exploration (se_v5) that predates the V2 plane-reuse work above
+// and was never merged. Renumbered from that source's T26–T33 since T26–T29
+// now belong to the 2D-reuse tests.
+//   T30: src_ready=1 during fill even when dst_ready=0
+//   T31: dst_valid=0 during fill — no data to FIFO
+//   T32: buffer circular layout after k_rows=2 fill
+//   T33: window run output sequence (k_rows=2, 4 cols, 1 output pos)
+//   T34: window slide — fetch 1 new row after first output position
+//   T35: all_done_r fires only at last window element, not earlier
+//   T36: backpressure during window run freezes win_out_row and idx0
+//   T37: start re-arm resets all window state
+//
 // Internal signals accessed via hierarchical reference (requires +acc):
 //   dut.fetch_accepted, dut.fetch_complete, dut.all_done_r
 //   dut.replay_accepted, dut.do_fetch, dut.replay_ptr
 //   dut.reuse_buf[], dut.buf_rdata
+//   dut.win_next_row, dut.win_out_row, dut.write_slot, dut.win_fetch_target,
+//   dut.win_replay_accepted
 
 `timescale 1ns/1ps
 import se_pkg::*;
@@ -113,6 +128,14 @@ module tb_reuse_buffer;
     repeat(4) @(posedge clk); #1;
     rst_n = 1;
     repeat(2) @(posedge clk); #1;
+  endtask
+
+  // ── Helper: pulse start (re-arm without a full reset) ─────────────────────
+  // Window tests need this: win_fetch_target only picks up desc.k_rows on
+  // the start branch of the RTL, not the rst_n branch, so do_reset() alone
+  // leaves it at 0 rather than desc.k_rows.
+  task do_start();
+    @(posedge clk); #1; start = 1; @(posedge clk); #1; start = 0;
   endtask
 
   // ── Helper: push N elements with data starting at base_val ────────────────
@@ -863,6 +886,245 @@ module tb_reuse_buffer;
     check32("T29 replay[0]=0x7000", dst_data, 32'h7000);
     repeat(4) @(posedge clk); #1;
     check("T29 all_done_r=1 (legacy path)", dut.all_done_r, 1'b1);
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // V3 Tests — window mode (k_rows > 1)
+    //
+    // Key invariants:
+    //   src_ready = 1 always for k_rows > 1  (fill bypasses FIFO backpressure)
+    //   dst_valid = 0 during fill             (no data pushed to FIFO on fetch)
+    //   Window run: win_out_row is inner loop (0..k_rows-1), idx0 outer (column)
+    //   Slide: after each output position, win_fetch_target++ → fetch 1 new row
+    //
+    // All tests set desc.k_rows = 2 after calling set_desc() (which defaults to 1).
+    // ═══════════════════════════════════════════════════════════════════════
+
+    // ── Test 30: src_ready=1 during fill even when dst_ready=0 ────────────
+    // Verify the fill path never stalls on FIFO backpressure.
+    test_id = 30;
+    $display("\n--- Test 30: src_ready=1 during window fill (dst_ready=0) ---");
+    do_reset(); set_desc(4, 2, 0, 2, 4, 16, 0);
+    desc.k_rows = 2; do_start();
+    dst_ready = 0;                       // simulate full FIFO
+    src_valid = 1; src_data = 32'hA0;
+    #1;
+    check("T30 src_ready=1 for k_rows>1 despite dst_ready=0", src_ready,         1'b1);
+    check("T30 fetch_accepted=1 (fill goes to buffer)",        dut.fetch_accepted, 1'b1);
+    @(posedge clk); #1; src_valid = 0; dst_ready = 1;
+    check32("T30 idx0=1 (fill accepted despite FIFO stall)", idx0, 32'd1);
+
+    // ── Test 31: dst_valid=0 on every fill cycle (k_rows=2) ───────────────
+    // Fill 2 rows × 4 cols. dst_valid must remain 0 throughout all 8 cycles.
+    test_id = 31;
+    $display("\n--- Test 31: dst_valid=0 during window fill ---");
+    do_reset(); set_desc(4, 1, 0, 2, 4, 16, 0);
+    desc.k_rows = 2; do_start();
+    begin
+      logic saw_dst_valid;
+      saw_dst_valid = 0;
+      for (int r = 0; r < 2; r++) begin
+        for (int c = 0; c < 4; c++) begin
+          src_valid = 1; src_data = 32'(r * 16 + c);
+          #1;
+          if (dst_valid) saw_dst_valid = 1;
+          @(posedge clk); #1;
+        end
+      end
+      src_valid = 0;
+      if (!saw_dst_valid) begin
+        $display("[PASS] T31 dst_valid=0 on all 8 fill cycles"); pass_count++;
+      end else begin
+        $display("[FAIL] T31 dst_valid asserted during fill"); fail_count++;
+      end
+    end
+
+    // ── Test 32: buffer circular layout after k_rows=2 fill ───────────────
+    // slot 0 = row 0: buf[0..3] = 0xA0..0xA3
+    // slot 1 = row 1: buf[4..7] = 0xB0..0xB3
+    // After: write_slot=0 (wrapped), win_next_row=2, do_fetch=0
+    test_id = 32;
+    $display("\n--- Test 32: buffer circular layout after k_rows=2 fill ---");
+    do_reset(); set_desc(4, 1, 0, 2, 4, 16, 0);
+    desc.k_rows = 2; do_start();
+    for (int i = 0; i < 4; i++) begin
+      src_valid = 1; src_data = 32'hA0 + 32'(i); @(posedge clk); #1;
+    end
+    for (int i = 0; i < 4; i++) begin
+      src_valid = 1; src_data = 32'hB0 + 32'(i); @(posedge clk); #1;
+    end
+    src_valid = 0;
+    for (int i = 0; i < 4; i++)
+      check32($sformatf("T32 buf[%0d]=row0[%0d]", i, i),   dut.reuse_buf[i],   32'hA0 + 32'(i));
+    for (int i = 0; i < 4; i++)
+      check32($sformatf("T32 buf[%0d]=row1[%0d]", i+4, i), dut.reuse_buf[i+4], 32'hB0 + 32'(i));
+    check32("T32 win_next_row=2 after fill",     dut.win_next_row, 32'd2);
+    check32("T32 write_slot=0 (wrapped back)",   dut.write_slot,  32'd0);
+    check  ("T32 do_fetch=0 (fill complete)",    dut.do_fetch,    1'b0);
+
+    // ── Test 33: window run output sequence (k_rows=2, 4 cols, 1 pos) ─────
+    // Expected (column-first, row-inner):
+    //   (A0,B0), (A1,B1), (A2,B2), (A3,B3)  → flat: A0 B0 A1 B1 A2 B2 A3 B3
+    // all_done_r fires after the 8th element (B3).
+    test_id = 33;
+    $display("\n--- Test 33: window run output sequence ---");
+    do_reset(); set_desc(4, 1, 0, 2, 4, 16, 0);
+    desc.k_rows = 2; do_start();
+    for (int i = 0; i < 4; i++) begin
+      src_valid = 1; src_data = 32'hA0 + 32'(i); @(posedge clk); #1;
+    end
+    for (int i = 0; i < 4; i++) begin
+      src_valid = 1; src_data = 32'hB0 + 32'(i); @(posedge clk); #1;
+    end
+    src_valid = 0;
+    begin
+      // col-major, row-inner: A0,B0,A1,B1,A2,B2,A3,B3
+      logic [31:0] exp [8];
+      exp[0]=32'hA0; exp[1]=32'hB0; exp[2]=32'hA1; exp[3]=32'hB1;
+      exp[4]=32'hA2; exp[5]=32'hB2; exp[6]=32'hA3; exp[7]=32'hB3;
+
+      // Element 0 is already presented combinationally after fill
+      check32("T33 run[0]", dst_data, exp[0]);
+      check  ("T33 dst_valid=1 on element 0", dst_valid, 1'b1);
+
+      for (int i = 0; i < 8; i++) begin
+        @(posedge clk); #1;
+        if (i < 7) begin
+          check32($sformatf("T33 run[%0d]", i+1), dst_data,      exp[i+1]);
+          check  ("T33 all_done_r=0 before last",  dut.all_done_r, 1'b0);
+        end else begin
+          check("T33 all_done_r=1 after last element", dut.all_done_r, 1'b1);
+          check("T33 dst_valid=0 after done",          dst_valid,      1'b0);
+        end
+      end
+    end
+    check("T33 fetch_done=1", fetch_done, 1'b1);
+
+    // ── Test 34: window slide — fetch 1 row between output positions ───────
+    // k_rows=2, bound={4,2}: fill rows 0,1 → run pos 0 (8 clocks) → slide
+    // (fetch row 2, 4 clocks) → run pos 1.
+    // Verifies: do_fetch=1 after pos 0, correct slot overwrite, pos 1 data.
+    test_id = 34;
+    $display("\n--- Test 34: window slide ---");
+    do_reset(); set_desc(4, 2, 0, 2, 4, 16, 0);
+    desc.k_rows = 2; do_start();
+    // Fill rows 0 (A0..A3) and 1 (B0..B3)
+    for (int i = 0; i < 4; i++) begin
+      src_valid = 1; src_data = 32'hA0 + 32'(i); @(posedge clk); #1;
+    end
+    for (int i = 0; i < 4; i++) begin
+      src_valid = 1; src_data = 32'hB0 + 32'(i); @(posedge clk); #1;
+    end
+    src_valid = 0;
+    // Drain pos 0 (8 run clocks) — slide triggers on last
+    repeat(8) @(posedge clk); #1;
+    check  ("T34 do_fetch=1 after pos 0 (slide armed)",  dut.do_fetch,        1'b1);
+    check32("T34 win_fetch_target=3 (win_next_row+1)",   dut.win_fetch_target, 32'd3);
+    check  ("T34 all_done_r=0 (one position remains)",   dut.all_done_r,       1'b0);
+    // Slide: feed row 2 (C0..C3) → overwrites slot 0
+    for (int i = 0; i < 4; i++) begin
+      src_valid = 1; src_data = 32'hC0 + 32'(i); @(posedge clk); #1;
+    end
+    src_valid = 0;
+    check32("T34 buf[0] = row2[0] (slot 0 overwritten)", dut.reuse_buf[0], 32'hC0);
+    check32("T34 buf[4] = row1[0] (slot 1 unchanged)",   dut.reuse_buf[4], 32'hB0);
+    check32("T34 write_slot=1 after slide",               dut.write_slot,   32'd1);
+    check  ("T34 do_fetch=0 (run phase 2)",               dut.do_fetch,     1'b0);
+    // Run pos 1: (B0,C0), (B1,C1), (B2,C2), (B3,C3)
+    begin
+      logic [31:0] exp2 [8];
+      exp2[0]=32'hB0; exp2[1]=32'hC0; exp2[2]=32'hB1; exp2[3]=32'hC1;
+      exp2[4]=32'hB2; exp2[5]=32'hC2; exp2[6]=32'hB3; exp2[7]=32'hC3;
+      check32("T34 pos1 run[0]", dst_data, exp2[0]);
+      for (int i = 0; i < 8; i++) begin
+        @(posedge clk); #1;
+        if (i < 7) check32($sformatf("T34 pos1 run[%0d]", i+1), dst_data, exp2[i+1]);
+      end
+    end
+    check("T34 all_done_r=1 after pos 1", dut.all_done_r, 1'b1);
+    check("T34 fetch_done=1",             fetch_done,      1'b1);
+
+    // ── Test 35: all_done_r fires only at last window element ─────────────
+    // Advance 7 of 8 run clocks and confirm all_done_r=0, then fire the 8th.
+    test_id = 35;
+    $display("\n--- Test 35: all_done_r timing ---");
+    do_reset(); set_desc(4, 1, 0, 2, 4, 16, 0);
+    desc.k_rows = 2; do_start();
+    for (int i = 0; i < 4; i++) begin
+      src_valid = 1; src_data = 32'hA0 + 32'(i); @(posedge clk); #1;
+    end
+    for (int i = 0; i < 4; i++) begin
+      src_valid = 1; src_data = 32'hB0 + 32'(i); @(posedge clk); #1;
+    end
+    src_valid = 0;
+    repeat(7) @(posedge clk); #1;
+    check("T35 all_done_r=0 after 7/8 run elements", dut.all_done_r, 1'b0);
+    check("T35 fetch_done=0 before last element",     fetch_done,     1'b0);
+    @(posedge clk); #1;
+    check("T35 all_done_r=1 after 8th element",       dut.all_done_r, 1'b1);
+    check("T35 fetch_done=1",                          fetch_done,     1'b1);
+
+    // ── Test 36: backpressure during window run ────────────────────────────
+    // After 2 run clocks (elements A0, B0 consumed), stall dst_ready=0.
+    // win_out_row and idx0 must freeze. Release: resume from A1.
+    test_id = 36;
+    $display("\n--- Test 36: backpressure during window run ---");
+    do_reset(); set_desc(4, 1, 0, 2, 4, 16, 0);
+    desc.k_rows = 2; do_start();
+    for (int i = 0; i < 4; i++) begin
+      src_valid = 1; src_data = 32'hA0 + 32'(i); @(posedge clk); #1;
+    end
+    for (int i = 0; i < 4; i++) begin
+      src_valid = 1; src_data = 32'hB0 + 32'(i); @(posedge clk); #1;
+    end
+    src_valid = 0;
+    // Clock 1: A0 consumed → win_out_row: 0→1
+    @(posedge clk); #1;
+    check32("T36 win_out_row=1 after clock 1", dut.win_out_row, 32'd1);
+    check32("T36 idx0=0 after clock 1",        idx0,            32'd0);
+    // Clock 2: B0 consumed → win_out_row: 1→0, idx0: 0→1
+    @(posedge clk); #1;
+    check32("T36 win_out_row=0 after clock 2", dut.win_out_row, 32'd0);
+    check32("T36 idx0=1 after clock 2",        idx0,            32'd1);
+    // Stall
+    dst_ready = 0; #1;
+    check("T36 win_replay_accepted=0 during stall", dut.win_replay_accepted, 1'b0);
+    @(posedge clk); #1;
+    check32("T36 win_out_row frozen (stall 1)", dut.win_out_row, 32'd0);
+    check32("T36 idx0 frozen (stall 1)",        idx0,            32'd1);
+    @(posedge clk); #1;
+    check32("T36 win_out_row frozen (stall 2)", dut.win_out_row, 32'd0);
+    check32("T36 idx0 frozen (stall 2)",        idx0,            32'd1);
+    // Release: next element is row0[col1] = A1
+    dst_ready = 1; #1;
+    check  ("T36 win_replay_accepted=1 after release",   dut.win_replay_accepted, 1'b1);
+    check32("T36 dst_data=0xA1 on resume (row0[col1])",  dst_data,                32'hA1);
+
+    // ── Test 37: start re-arm resets all window state ─────────────────────
+    // Run to completion (bound={2,1}, k_rows=2 → 4 fill + 4 run cycles),
+    // then pulse start. All window registers must return to initial values.
+    test_id = 37;
+    $display("\n--- Test 37: start re-arm resets window state ---");
+    do_reset(); set_desc(2, 1, 0, 2, 4, 8, 0);
+    desc.k_rows = 2; do_start();
+    // Fill 2 rows × 2 cols
+    for (int i = 0; i < 2; i++) begin
+      src_valid = 1; src_data = 32'hA0 + 32'(i); @(posedge clk); #1;
+    end
+    for (int i = 0; i < 2; i++) begin
+      src_valid = 1; src_data = 32'hB0 + 32'(i); @(posedge clk); #1;
+    end
+    src_valid = 0;
+    // Run to done (4 clocks: A0,B0,A1,B1)
+    repeat(4) @(posedge clk); #1;
+    check("T37 all_done_r=1 before re-arm", dut.all_done_r, 1'b1);
+    // Pulse start
+    @(posedge clk); #1; start = 1; @(posedge clk); #1; start = 0;
+    check32("T37 win_next_row=0 after start",       dut.win_next_row,     32'd0);
+    check32("T37 win_fetch_target=k_rows=2",        dut.win_fetch_target, 32'd2);
+    check32("T37 win_out_row=0 after start",        dut.win_out_row,      32'd0);
+    check32("T37 write_slot=0 after start",         dut.write_slot,       32'd0);
+    check  ("T37 all_done_r=0 after start",         dut.all_done_r,       1'b0);
+    check  ("T37 do_fetch=1 (ready to fill again)", dut.do_fetch,         1'b1);
 
     // ── Summary ──────────────────────────────────────────────────────────────
     $display("\n=== %0d passed, %0d failed ===", pass_count, fail_count);
